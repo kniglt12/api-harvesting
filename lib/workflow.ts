@@ -29,17 +29,25 @@ export async function runFullWorkflow(projectPath: string) {
 
   // 增强符号解析：为每个 endpoint 尝试解析相关的 TS 类型
   for (const endpoint of apiMap.endpoints) {
-      // 提取 snippet 中可能引用的类型名称 (简单启发式)
-      const typeMatches = endpoint.snippet.match(/: \s*([A-Z]\w+)/g);
+      const typesToResolve = new Set<string>();
+      
+      // 优先使用 AST 提取的类型注解
+      if (endpoint.typeAnnotations) {
+          endpoint.typeAnnotations.forEach(t => typesToResolve.add(t));
+      }
+      
+      // 降级使用正则启发式 (以防 AST 未能覆盖复杂声明)
+      const typeMatches = endpoint.snippet?.match(/: \s*([A-Z]\w+)/g);
       if (typeMatches) {
-          for (const match of typeMatches) {
-              const typeName = match.split(':')[1].trim();
-              if (!variableCollection[typeName]) {
-                  console.log(`  Resolving symbol: ${typeName}...`);
-                  const definition = await resolveSymbol(typeName, endpoint.file, projectPath);
-                  if (definition) {
-                      variableCollection[typeName] = definition;
-                  }
+          typeMatches.forEach(match => typesToResolve.add(match.split(':')[1].trim()));
+      }
+
+      for (const typeName of typesToResolve) {
+          if (!variableCollection[typeName]) {
+              console.log(`  Resolving symbol: ${typeName}...`);
+              const definition = await resolveSymbol(typeName, endpoint.file, projectPath);
+              if (definition) {
+                  variableCollection[typeName] = definition;
               }
           }
       }

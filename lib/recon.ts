@@ -1,6 +1,10 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { glob } from 'glob';
+import { parse } from '@babel/parser';
+import _traverse from '@babel/traverse';
+
+const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
 
 /**
  * 全局符号表类型
@@ -51,22 +55,31 @@ export async function performGlobalRecon(projectPath: string): Promise<SymbolTab
         if (match && !table.baseUrl) table.baseUrl = match[1];
       }
 
-      // 1.3 类型与枚举收集 (简单正则，后续可通过 resolver 强化)
-      if (file.endsWith('.ts')) {
-        // 枚举提取
-        const enumMatches = code.matchAll(/export\s+enum\s+(\w+)\s*\{([^}]*)\}/g);
-        for (const match of enumMatches) {
-          const enumName = match[1];
-          const enumValues = match[2].split(',').map(v => v.trim().split('=')[0].trim()).filter(v => v);
-          table.enums[enumName] = enumValues;
-        }
-
-        // 简单接口/类型提取 (仅顶层)
-        const typeMatches = code.matchAll(/export\s+(?:interface|type)\s+(\w+)/g);
-        for (const match of typeMatches) {
-          const typeName = match[1];
-          // 记录出现的关键类型名称，具体的定义将在 workflow 阶段通过 resolver 深度解析
-          table.types[typeName] = `Defined in ${file}`;
+      // 1.3 类型与枚举收集 (使用 AST 替代正则，更加准确)
+      if (file.endsWith('.ts') || file.endsWith('.tsx')) {
+        try {
+          const ast = parse(code, { sourceType: 'module', plugins: ['typescript', 'jsx'] });
+          traverse(ast, {
+            TSEnumDeclaration(p) {
+              if (p.parent.type === 'ExportNamedDeclaration' || p.parent.type === 'ExportDefaultDeclaration') {
+                const enumName = p.node.id.name;
+                const enumValues = p.node.members.map(m => (m.id.type === 'Identifier' ? m.id.name : (m.id as any).value));
+                table.enums[enumName] = enumValues;
+              }
+            },
+            TSInterfaceDeclaration(p) {
+              if (p.parent.type === 'ExportNamedDeclaration' || p.parent.type === 'ExportDefaultDeclaration') {
+                table.types[p.node.id.name] = `Defined in ${file}`;
+              }
+            },
+            TSTypeAliasDeclaration(p) {
+              if (p.parent.type === 'ExportNamedDeclaration' || p.parent.type === 'ExportDefaultDeclaration') {
+                table.types[p.node.id.name] = `Defined in ${file}`;
+              }
+            }
+          });
+        } catch (e) {
+          // 忽略单个文件解析错误
         }
       }
     } catch (err) {

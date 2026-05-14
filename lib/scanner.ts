@@ -50,9 +50,9 @@ export function scanFile(code: string, filePath: string, customClients: string[]
 
   // Extract script from .vue or .svelte files
   if (filePath.endsWith('.vue') || filePath.endsWith('.svelte')) {
-    const scriptMatch = code.match(/<script.*?>([\s\S]*?)<\/script>/);
-    if (scriptMatch) {
-      codeToParse = scriptMatch[1];
+    const scriptMatches = Array.from(code.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g));
+    if (scriptMatches.length > 0) {
+      codeToParse = scriptMatches.map(m => m[1]).join('\n');
     } else {
       return []; // No script found
     }
@@ -141,6 +141,23 @@ export function scanFile(code: string, filePath: string, customClients: string[]
             }
           }
 
+          let typeAnnotations: string[] = [];
+          if ((path.node as any).typeParameters && (path.node as any).typeParameters.type === 'TSTypeParameterInstantiation') {
+            (path.node as any).typeParameters.params.forEach((param: any) => {
+              if (param.type === 'TSTypeReference' && param.typeName.type === 'Identifier') {
+                typeAnnotations.push(param.typeName.name);
+              }
+            });
+          }
+          if (path.parent.type === 'VariableDeclarator') {
+            if (path.parent.id.type === 'Identifier' && (path.parent.id as any).typeAnnotation && (path.parent.id as any).typeAnnotation.type === 'TSTypeAnnotation') {
+               const typeAnn = (path.parent.id as any).typeAnnotation.typeAnnotation;
+               if (typeAnn.type === 'TSTypeReference' && typeAnn.typeName.type === 'Identifier') {
+                  typeAnnotations.push(typeAnn.typeName.name);
+               }
+            }
+          }
+
           results.push({
             file: filePath,
             line: callee.loc?.start.line || 0,
@@ -148,7 +165,8 @@ export function scanFile(code: string, filePath: string, customClients: string[]
             method,
             url,
             imports: {},
-            snippet: codeToParse.slice(path.node.start!, path.node.end!) // 使用完整表达式作为 snippet
+            snippet: codeToParse.slice(path.node.start!, path.node.end!), // 使用完整表达式作为 snippet
+            typeAnnotations
           });
         }
       }

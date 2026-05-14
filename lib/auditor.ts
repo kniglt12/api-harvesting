@@ -20,13 +20,15 @@ export async function performFullAudit(projectPath: string): Promise<ApiMap> {
   };
 
   const customClients = new Set<string>();
+  const fileCache = new Map<string, string>();
 
-  // 第一遍扫描：发现所有潜在的自定义请求客户端
+  // 第一遍扫描：发现所有潜在的自定义请求客户端并缓存文件
   console.log('  Detecting custom API clients...');
   for (const file of files) {
     const fullPath = path.join(projectPath, file);
     try {
       const code = await fs.readFile(fullPath, 'utf-8');
+      fileCache.set(file, code);
       const detected = detectCustomClients(code);
       detected.forEach(c => customClients.add(c));
     } catch (err) {
@@ -39,9 +41,9 @@ export async function performFullAudit(projectPath: string): Promise<ApiMap> {
 
   // 第二遍扫描：提取 API 调用
   for (const file of files) {
-    const fullPath = path.join(projectPath, file);
     try {
-      const code = await fs.readFile(fullPath, 'utf-8');
+      const code = fileCache.get(file);
+      if (!code) continue;
       const calls = scanFile(code, file, clientsArray);
       
       if (calls.length > 0) {

@@ -7,6 +7,7 @@ export interface ApiCallContext {
   url?: string;
   imports: Record<string, string>;
   snippet?: string; // Stores only the relevant code block, not the full file
+  typeAnnotations?: string[]; // Extracted TS types from AST
 }
 
 export interface ParamMeta {

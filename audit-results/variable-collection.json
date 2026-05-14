@@ -1,0 +1,3 @@
+{
+  "SessionConfig": "interface SessionConfig {\r\n  baseUrl: string;\r\n  token?: string;\r\n  headers?: Record<string, string>;\r\n}"
+}
