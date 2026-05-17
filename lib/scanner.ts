@@ -15,7 +15,7 @@ export function detectCustomClients(code: string): string[] {
       ImportDeclaration(path) {
         const source = path.node.source.value;
         // 如果导入源包含 request, api, client, service 等关键词，将其导入的变量视为潜在客户端
-        if (/request|api|client|service|http/i.test(source)) {
+        if (/request|api|client|service|http|socket/i.test(source)) {
           path.node.specifiers.forEach(s => {
             clients.add(s.local.name);
           });
@@ -46,7 +46,7 @@ export function detectCustomClients(code: string): string[] {
 
 export function scanFile(code: string, filePath: string, customClients: string[] = []): ApiCallContext[] {
   let codeToParse = code;
-  const knownClients = new Set([...['axios', 'fetch', 'api', 'http', 'request'], ...customClients]);
+  const knownClients = new Set([...['axios', 'fetch', 'api', 'http', 'request', 'socket'], ...customClients]);
 
   // Extract script from .vue or .svelte files
   if (filePath.endsWith('.vue') || filePath.endsWith('.svelte')) {
@@ -99,7 +99,9 @@ export function scanFile(code: string, filePath: string, customClients: string[]
           }
 
           const args = path.node.arguments;
+          let paramsRaw: string[] = [];
           if (args.length > 0) {
+            paramsRaw = args.map((arg: any) => codeToParse.slice(arg.start, arg.end));
             const firstArg = args[0];
             if (firstArg.type === 'StringLiteral') {
               url = firstArg.value;
@@ -166,7 +168,8 @@ export function scanFile(code: string, filePath: string, customClients: string[]
             url,
             imports: {},
             snippet: codeToParse.slice(path.node.start!, path.node.end!), // 使用完整表达式作为 snippet
-            typeAnnotations
+            typeAnnotations,
+            paramsRaw
           });
         }
       }

@@ -8,6 +8,7 @@ export interface ApiCallContext {
   imports: Record<string, string>;
   snippet?: string; // Stores only the relevant code block, not the full file
   typeAnnotations?: string[]; // Extracted TS types from AST
+  paramsRaw?: string[]; // Raw AST strings of arguments passed to the API call
 }
 
 export interface ParamMeta {

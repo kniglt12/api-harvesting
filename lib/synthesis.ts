@@ -7,6 +7,9 @@ export interface CommandSpec {
   method: string;
   params: ParamMeta[];
   description: string;
+  sourceFile?: string;
+  lineNumber?: number;
+  snippet?: string;
 }
 
 /**
@@ -55,35 +58,61 @@ export function synthesizeCommandMap(auditData: any, symbolMap: any, projectPath
 
     const cmdName = `${prefix}.${suffix}`.toLowerCase().replace(/[^a-z0-9.]/g, '');
 
-    // 提取函数签名中的参数 (更稳健的正则，支持箭头函数)
-    const paramsMatch = ep.snippet.match(/(?:export async function \w+|const \w+ = async|export const \w+ =)\s*\(([\s\S]*?)\)/);
-    const paramsRaw = paramsMatch ? paramsMatch[1].split(',').filter((s: string) => s.trim()) : [];
-    const params: ParamMeta[] = paramsRaw.map((p: string) => {
-      const parts = p.split(':').map((s: string) => s.trim());
-      const name = parts[0].replace(/[{} ]/g, ''); // 处理解构的情况，虽然这里可能需要更复杂的逻辑
-      
-      let location: 'path' | 'body' | 'query' = 'query';
-      if (url.includes(`{${name}}`) || url.includes(`:${name}`)) {
-          location = 'path';
-      } else if (['POST', 'PUT', 'PATCH'].includes(method)) {
-          location = 'body';
-      } else {
-          location = 'query';
-      }
+    const params: ParamMeta[] = [];
+    
+    // Add path parameters parsed from the URL string
+    const pathVars = url.match(/\{([a-zA-Z0-9_.]+)\}/g);
+    if (pathVars) {
+        pathVars.forEach((pv: string) => {
+            const name = pv.replace(/[{}]/g, '');
+            params.push({
+                name,
+                type: 'string',
+                location: 'path',
+                description: `Path parameter ${name}`
+            });
+        });
+    }
 
-      return { 
-        name, 
-        type: parts[1] || 'any',
-        location,
-        description: `[AI Placeholder] Inferred parameter ${name} for ${method} request`
-      };
-    });
+    if (ep.paramsRaw && ep.paramsRaw.length > 1) {
+        // usually the second argument is the payload or config
+        const payloadArg = ep.paramsRaw[1];
+        if (['POST', 'PUT', 'PATCH', 'EMIT'].includes(method)) {
+            params.push({
+                name: 'payload',
+                type: 'any',
+                location: 'body',
+                description: `Payload: ${payloadArg}`
+            });
+        } else if (method === 'GET' && payloadArg) {
+            params.push({
+                name: 'query',
+                type: 'any',
+                location: 'query',
+                description: `Query/Config: ${payloadArg}`
+            });
+        }
+    }
+
+    // Generate a better description
+    let humanReadableMethod = method === 'EMIT' ? 'Socket Event' : `${method} API`;
+    let descAction = 'Executes';
+    if (method === 'GET') descAction = 'Retrieves data from';
+    if (method === 'POST') descAction = 'Submits data to';
+    if (method === 'PUT' || method === 'PATCH') descAction = 'Updates data at';
+    if (method === 'DELETE') descAction = 'Deletes data at';
+    if (method === 'EMIT') descAction = 'Emits WebSocket event to';
+
+    const description = `${descAction} ${url}. Type: ${humanReadableMethod}. ${params.length > 0 ? `Requires ${params.length} parameter(s).` : 'No parameters required.'}`;
 
     map[cmdName] = {
       url,
       method,
       params,
-      description: `[AI Placeholder] ${method} request to ${url}`
+      description,
+      sourceFile: ep.file,
+      lineNumber: ep.line,
+      snippet: ep.snippet
     };
   });
 
