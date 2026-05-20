@@ -74,9 +74,13 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
           p.node.specifiers.forEach(s => {
             imports[s.local.name] = source;
 
-            // 如果导入源路径包含 api/request/client/http/service/fetch/axios 关键词
+            // 修复 2: 过滤类型名 — 大写开头的通常是 TS 类型/接口
             if (/api|request|client|http|service|fetch|axios/i.test(source)) {
-              globalClients.add(s.local.name);
+              const name = s.local.name;
+              if (!/^(?:[A-Z]|I[A-Z])/.test(name) ||
+                  /^(axios|fetch|request|api|http|ajax)$/i.test(name)) {
+                globalClients.add(name);
+              }
             }
           });
         },
@@ -151,6 +155,9 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
   const unresolved: UnresolvedEntry[] = [];
   let filesFailed = 0;
 
+  // 修复 1: 调用点去重 (sourceFile + line + expression)
+  const seen = new Set<string>();
+
   console.log(`  Pass 2: Wide matching (5 rules)...`);
 
   for (const file of files) {
@@ -174,6 +181,18 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
       const imports = fileImports.get(file) || {};
       const lines = codeToParse.split('\n');
       const codeSlice = (start: number, end: number) => codeToParse.slice(start, end);
+
+      // 去重辅助
+      const tryAdd = (entry: ResolvedEntry | UnresolvedEntry) => {
+        const key = `${entry.sourceFile}:${entry.line}:${entry.expression.slice(0, 80)}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        if ('url' in entry && (entry as ResolvedEntry).url) {
+          resolved.push(entry as ResolvedEntry);
+        } else {
+          unresolved.push(entry as UnresolvedEntry);
+        }
+      };
 
       traverse(ast, {
         CallExpression(p) {
@@ -209,8 +228,8 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                   paramsRaw, p.node, unresolvedReason, ['HTTP method call on object: ' + (objName || 'unknown')]
                 );
-                if (isResolved) resolved.push(entry as ResolvedEntry);
-                else unresolved.push(entry as UnresolvedEntry);
+                if (isResolved) tryAdd(entry as ResolvedEntry);
+                else tryAdd(entry as UnresolvedEntry);
               }
             }
           }
@@ -239,6 +258,9 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
             let url = '';
             let isResolved = false;
             let unresolvedReason: UnresolvedReason = 'variable_url';
+            let skip = false;
+            let payloadType: string | undefined;
+            let payloadInline: Record<string, any> | null = null;
 
             if (args.length > 0) {
               const firstArg = args[0];
@@ -252,27 +274,36 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                 if (!isResolved) unresolvedReason = 'template_dynamic';
               } else if (firstArg.type === 'ObjectExpression') {
                 const extracted = extractObjectConfig(firstArg, codeSlice);
-                url = extracted.url;
-                if (extracted.method) method = extracted.method;
-                isResolved = extracted.urlIsLiteral;
-                if (!isResolved) unresolvedReason = 'config_object';
+                if (!extracted.hasUrl) {
+                  skip = true;
+                } else {
+                  url = extracted.url;
+                  if (extracted.method) method = extracted.method;
+                  isResolved = extracted.urlIsLiteral;
+                  if (!isResolved) unresolvedReason = 'config_object';
+                  // 提取 payload 类型：如果 data 是函数参数且带类型注解
+                  if (extracted.dataVarName) {
+                    payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
+                  }
+                  if (extracted.dataInline) payloadInline = extracted.dataInline;
+                }
               } else {
-                // 第一个参数不是字面量 → 标记为 unresolved
                 url = `[UNRESOLVED: ${codeSlice(firstArg.start!, firstArg.end!)}]`;
                 isResolved = false;
                 unresolvedReason = 'variable_url';
               }
             }
 
-            if (url || !isResolved) {
+            if (!skip && (url || !isResolved)) {
               const entry = buildEntry(
                 isResolved, url, method, file, line,
                 codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                 paramsRaw, p.node, unresolvedReason,
-                [callee.type === 'Identifier' ? `Direct call: ${callee.name}` : `Client: ${callee.object.type === 'Identifier' ? callee.object.name : 'unknown'}`]
+                [callee.type === 'Identifier' ? `Direct call: ${callee.name}` : `Client: ${callee.object.type === 'Identifier' ? callee.object.name : 'unknown'}`],
+                payloadType, payloadInline
               );
-              if (isResolved) resolved.push(entry as ResolvedEntry);
-              else unresolved.push(entry as UnresolvedEntry);
+              if (isResolved) tryAdd(entry);
+              else tryAdd(entry);
             }
           }
 
@@ -281,27 +312,33 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
             const calleeName = callee.name;
             const args = p.node.arguments;
             if (args.length > 0 && args[0].type === 'ObjectExpression') {
-              let hasApiProps = false;
+              // 修复 4: 必须显式包含 url 属性才触发
+              let hasUrl = false;
               args[0].properties.forEach((prop: any) => {
                 if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier' &&
-                  (prop.key.name === 'url' || prop.key.name === 'method' || prop.key.name === 'baseURL')) {
-                  hasApiProps = true;
+                  prop.key.name === 'url') {
+                  hasUrl = true;
                 }
               });
-              if (hasApiProps) {
+              if (hasUrl) {
                 const extracted = extractObjectConfig(args[0], codeSlice);
                 const method = extracted.method || 'GET';
                 const isResolved = extracted.urlIsLiteral;
                 const paramsRaw: string[] = [];
+                let payloadType: string | undefined;
+                if (extracted.dataVarName) {
+                  payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
+                }
 
                 const entry = buildEntry(
                   isResolved, extracted.url, method, file, line,
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                   paramsRaw, p.node, isResolved ? undefined : 'config_object',
-                  [`Config object call: ${calleeName}({ url, method })`]
+                  [`Config object call: ${calleeName}({ url, method })`],
+                  payloadType, extracted.dataInline
                 );
-                if (isResolved) resolved.push(entry as ResolvedEntry);
-                else unresolved.push(entry as UnresolvedEntry);
+                if (isResolved) tryAdd(entry);
+                else tryAdd(entry);
               }
             }
           }
@@ -316,6 +353,9 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
               let url = '';
               let isResolved = false;
               let unresolvedReason: UnresolvedReason = 'variable_url';
+              let skip = false;
+              let payloadType: string | undefined;
+              let payloadInline: Record<string, any> | null = null;
 
               if (args.length > 0) {
                 if (args[0].type === 'StringLiteral') {
@@ -328,22 +368,31 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                   if (!isResolved) unresolvedReason = 'template_dynamic';
                 } else if (args[0].type === 'ObjectExpression') {
                   const extracted = extractObjectConfig(args[0], codeSlice);
-                  url = extracted.url;
-                  if (extracted.method) method = extracted.method;
-                  isResolved = extracted.urlIsLiteral;
-                  if (!isResolved) unresolvedReason = 'config_object';
+                  if (!extracted.hasUrl) {
+                    skip = true;
+                  } else {
+                    url = extracted.url;
+                    if (extracted.method) method = extracted.method;
+                    isResolved = extracted.urlIsLiteral;
+                    if (!isResolved) unresolvedReason = 'config_object';
+                    if (extracted.dataVarName) {
+                      payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
+                    }
+                    if (extracted.dataInline) payloadInline = extracted.dataInline;
+                  }
                 }
               }
 
-              if (url || !isResolved) {
+              if (!skip && (url || !isResolved)) {
                 const entry = buildEntry(
                   isResolved, url, method, file, line,
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                   paramsRaw, p.node, unresolvedReason,
-                  [`Direct HTTP call: ${calleeName}()`]
+                  [`Direct HTTP call: ${calleeName}()`],
+                  payloadType, payloadInline
                 );
-                if (isResolved) resolved.push(entry as ResolvedEntry);
-                else unresolved.push(entry as UnresolvedEntry);
+                if (isResolved) tryAdd(entry);
+                else tryAdd(entry);
               }
             }
           }
@@ -351,6 +400,14 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
 
         // ---- 规则 3: 字符串启发式 ----
         VariableDeclarator(p) {
+          // 修复 3: 排除类型注解内的字符串（父节点是 TSTypeAnnotation 或 type parameter）
+          const parent = p.parent as any;
+          if (parent.typeAnnotation || parent.type === 'TSTypeParameterDeclaration') return;
+
+          // 必须在模块顶层或函数顶层，不在嵌套对象/类型中
+          const grandParent = p.parentPath?.parent as any;
+          if (grandParent?.type === 'TSTypeAnnotation' || grandParent?.type === 'TSTypeLiteral') return;
+
           if (p.node.init && (p.node.init.type === 'StringLiteral' || p.node.init.type === 'TemplateLiteral')) {
             let value = '';
             let isResolved = false;
@@ -369,30 +426,14 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                 const endLine = Math.min(lines.length, p.node.loc!.end.line + 4);
                 const snippet = lines.slice(startLine, endLine).join('\n');
 
-                if (isResolved) {
-                  resolved.push({
-                    url: value,
-                    method: 'UNKNOWN',
-                    sourceFile: file,
-                    line: p.node.loc!.start.line,
-                    expression: codeToParse.slice(p.node.start!, p.node.end!),
-                    typeAnnotations: [],
-                    paramsRaw: [],
-                    snippet,
-                    imports,
-                  });
-                } else {
-                  unresolved.push({
-                    reason: 'potential_route',
-                    expression: codeToParse.slice(p.node.start!, p.node.end!),
-                    sourceFile: file,
-                    line: p.node.loc!.start.line,
-                    imports,
-                    snippet,
-                    method: 'UNKNOWN',
-                    hints: ['潜在 API 路径定义（字符串启发式匹配）', `值: ${value}`],
-                  });
-                }
+                const entry = buildEntry(
+                  isResolved, value, 'UNKNOWN', file, p.node.loc!.start.line,
+                  codeToParse.slice(p.node.start!, p.node.end!), imports, codeToParse,
+                  [], p.node,
+                  isResolved ? undefined : 'potential_route',
+                  ['潜在 API 路径定义（字符串启发式匹配）']
+                );
+                tryAdd(entry);
                 break;
               }
             }
@@ -448,10 +489,19 @@ function extractUrl(
 
   if (arg.type === 'ObjectExpression') {
     const extracted = extractObjectConfig(arg, codeSlice);
+    if (extracted.hasUrl) {
+      return {
+        url: extracted.url,
+        isResolved: extracted.urlIsLiteral,
+        unresolvedReason: extracted.urlIsLiteral ? undefined : 'config_object',
+      };
+    }
+    // 修复 4: 对象无 url 属性 → 回退为 variable_url
+    const exprCode = codeSlice(arg.start!, arg.end!);
     return {
-      url: extracted.url,
-      isResolved: extracted.urlIsLiteral,
-      unresolvedReason: extracted.urlIsLiteral ? undefined : 'config_object',
+      url: exprCode.length > 100 ? exprCode.slice(0, 100) + '...' : exprCode,
+      isResolved: false,
+      unresolvedReason: 'variable_url',
     };
   }
 
@@ -493,15 +543,19 @@ function extractTemplateLiteral(
 function extractObjectConfig(
   node: any,
   codeSlice: (s: number, e: number) => string
-): { url: string; method: string; urlIsLiteral: boolean } {
+): { url: string; method: string; urlIsLiteral: boolean; hasUrl: boolean; dataVarName: string; dataInline: Record<string, any> | null } {
   let url = '';
   let method = '';
   let urlIsLiteral = false;
+  let hasUrl = false;
+  let dataVarName = '';
+  let dataInline: Record<string, any> | null = null;
 
   if (node.properties) {
     for (const prop of node.properties) {
       if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier') {
         if (prop.key.name === 'url') {
+          hasUrl = true;
           if (prop.value.type === 'StringLiteral') {
             url = prop.value.value;
             urlIsLiteral = true;
@@ -517,11 +571,59 @@ function extractObjectConfig(
         if (prop.key.name === 'method' && prop.value.type === 'StringLiteral') {
           method = prop.value.value.toUpperCase();
         }
+        // 捕获 data 字段：如果是标识符 → 函数参数引用；如果是对象字面量 → 内联结构
+        if (prop.key.name === 'data') {
+          if (prop.value.type === 'Identifier') {
+            dataVarName = prop.value.name;
+          } else if (prop.value.type === 'ObjectExpression') {
+            dataInline = {};
+            prop.value.properties.forEach((p: any) => {
+              if (p.type === 'ObjectProperty' && p.key.type === 'Identifier') {
+                dataInline![p.key.name] = codeSlice(p.value.start!, p.value.end!);
+              }
+            });
+          }
+        }
       }
     }
   }
 
-  return { url, method, urlIsLiteral };
+  return { url, method, urlIsLiteral, hasUrl, dataVarName, dataInline };
+}
+
+/**
+ * 从 CallExpression 向上遍历 AST，找到包含此调用的函数，检查指定参数是否有 TS 类型标注
+ */
+function findParamType(
+  callPath: any,
+  paramName: string,
+  codeSlice: (s: number, e: number) => string
+): string | null {
+  let current = callPath.parentPath;
+  let depth = 0;
+  while (current && depth < 20) {
+    const node = current.node;
+    if (
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression' ||
+      node.type === 'ObjectMethod'
+    ) {
+      const params = node.params || [];
+      for (const param of params) {
+        if (param.type === 'Identifier' && param.name === paramName) {
+          if (param.typeAnnotation?.typeAnnotation) {
+            return codeSlice(param.typeAnnotation.start!, param.typeAnnotation.end!).replace(/^:\s*/, '');
+          }
+        }
+      }
+      break;
+    }
+    if (node.type === 'Program' || node.type === 'ExportDefaultDeclaration') break;
+    current = current.parentPath;
+    depth++;
+  }
+  return null;
 }
 
 function buildEntry(
@@ -536,7 +638,9 @@ function buildEntry(
   paramsRaw: string[],
   node: any,
   unresolvedReason?: UnresolvedReason,
-  hints?: string[]
+  hints?: string[],
+  payloadType?: string,
+  payloadInline?: Record<string, any> | null
 ): ResolvedEntry | UnresolvedEntry {
   const lines = codeToParse.split('\n');
   const startLine = Math.max(0, line - 8);
@@ -551,7 +655,7 @@ function buildEntry(
   }
 
   if (isResolved) {
-    return {
+    const result: any = {
       url,
       method,
       sourceFile: file,
@@ -562,9 +666,12 @@ function buildEntry(
       snippet,
       imports,
     };
+    if (payloadType) result.payloadType = payloadType;
+    if (payloadInline) result.payloadInline = payloadInline;
+    return result;
   }
 
-  return {
+  const result: any = {
     reason: unresolvedReason!,
     expression,
     sourceFile: file,
@@ -574,4 +681,7 @@ function buildEntry(
     method,
     hints: hints || [],
   };
+  if (payloadType) result.payloadType = payloadType;
+  if (payloadInline) result.payloadInline = payloadInline;
+  return result;
 }

@@ -51,6 +51,8 @@ export function prepareAgentChunks(projectPath: string, chunkSize: number = 20) 
         lineNumber: entry.lineNumber,
         snippet: entry.snippet,
         description: entry.description,
+        payloadType: entry.payload?._type || null,
+        payloadSource: entry.payload?._source || null,
       })),
       instructions: `
 对以上 ${chunk.length} 个未解析的 API 调用，请逐一分析：

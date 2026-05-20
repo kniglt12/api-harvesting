@@ -19,7 +19,7 @@ export function parseArgs(argv: string[]) {
       options.push(arg);
     } else if (arg.includes(':=')) {
       const [key, ...valueParts] = arg.split(':=');
-      const value = valueParts.join(':='); // 处理可能存在的冒号
+      const value = valueParts.join(':=');
       try {
         args[key] = JSON.parse(value);
       } catch (e) {
@@ -37,6 +37,7 @@ export function parseArgs(argv: string[]) {
 
 /**
  * CLI 运行器：处理 --list, --help 和命令执行
+ * 支持新的 command-map 格式: { globalConfig, resolved[], unresolved[] }
  */
 export async function runCli(
   argv: string[],
@@ -46,41 +47,82 @@ export async function runCli(
 ) {
   const { cmd, args, options } = parseArgs(argv);
 
+  const resolved = commandMap.resolved || [];
+  const resolvedMap: Record<string, any> = {};
+  for (const entry of resolved) {
+    const name = `${entry.method}_${entry.url}`.replace(/[{}]/g, '').replace(/[/:]/g, '_');
+    resolvedMap[name] = entry;
+  }
+
   if (options.includes('--list')) {
     console.log('Available commands:');
-    Object.keys(commandMap).forEach(name => console.log(`- ${name}`));
+    console.log('Index | Method | URL | Description');
+    console.log('-----|--------|-----|-----------');
+    resolved.forEach((entry: any, i: number) => {
+      const url = entry.url || '';
+      const desc = (entry.description || '').slice(0, 50);
+      console.log(`${i} | ${entry.method} | ${url} | ${desc}`);
+    });
     return;
   }
 
   if (!cmd) {
-    console.log('Usage: node lib/cli.ts <cmd> [key=value] [key:=json] [--options]');
+    console.log('Usage: npx tsx scripts/cli.ts <cmd_name_or_index> [key=value] [key:=json] [--options]');
+    console.log('       npx tsx scripts/cli.ts --list');
+    console.log('       npx tsx scripts/cli.ts <index> --help');
     return;
   }
 
+  // 按名称、索引或 URL 片段查找
+  let spec = resolvedMap[cmd] || resolved[parseInt(cmd)] || resolved.find((e: any) =>
+    e.url?.includes(cmd) || e.description?.includes(cmd)
+  );
+
+  if (!spec) {
+    const matches = resolved.filter((e: any) =>
+      e.url?.toLowerCase().includes(cmd.toLowerCase())
+    );
+    if (matches.length === 1) {
+      spec = matches[0];
+    } else if (matches.length > 1) {
+      console.log(`Multiple matches for "${cmd}":`);
+      matches.forEach((m: any) => console.log(`  ${m.method} ${m.url} - ${m.description || ''}`));
+      return;
+    }
+  }
+
   if (options.includes('--help')) {
-    const spec = commandMap[cmd];
     if (spec) {
-      console.log(`Command: ${cmd}`);
       console.log(`URL: ${spec.url}`);
       console.log(`Method: ${spec.method}`);
       console.log(`Description: ${spec.description || 'No description'}`);
+      console.log(`Source: ${spec.sourceFile} (Line ${spec.lineNumber})`);
       if (spec.params && spec.params.length > 0) {
         console.log('Parameters:');
         spec.params.forEach((p: any) => {
           console.log(`  - ${p.name} (${p.type}, ${p.location}): ${p.description || ''}`);
         });
       }
+      if (spec.payload) {
+        console.log('Payload:');
+        console.log(JSON.stringify(spec.payload, null, 2));
+      }
     } else {
-      console.error(`Command ${cmd} not found.`);
+      console.error(`Command "${cmd}" not found.`);
     }
     return;
   }
 
+  if (!spec) {
+    console.error(`Command "${cmd}" not found. Use --list to see available commands.`);
+    return;
+  }
+
   try {
-    const result = await executor(commandMap[cmd], args, config);
+    const result = await executor(spec, args, config);
     console.log(JSON.stringify(result, null, 2));
   } catch (e: any) {
-    console.error(`Error executing command ${cmd}:`, e.message);
+    console.error(`Error executing command:`, e.message);
   }
 }
 
@@ -88,8 +130,7 @@ export async function runCli(
 if (process.argv[1].includes('cli.ts')) {
     const rawArgs = process.argv.slice(2);
     const { cmd, options } = parseArgs(rawArgs);
-    
-    // 从环境变量或参数中获取配置
+
     const projectPath = process.env.PROJECT_PATH || process.cwd();
     const mapPath = path.join(projectPath, 'audit-results', 'command-map.json');
     const baseUrl = process.env.BASE_URL || '';

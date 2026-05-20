@@ -53,7 +53,6 @@ export function synthesizeCommandMap(scanResult: ScanResult, projectPath: string
 
 function resolvedToCommand(entry: ResolvedEntry): CommandSpec {
   const params: ParamMeta[] = [];
-  const cmdName = generateCmdName(entry.url, entry.method);
 
   // 路径参数
   const pathVars = entry.url.match(/\{([a-zA-Z0-9_.]+)\}/g);
@@ -67,11 +66,32 @@ function resolvedToCommand(entry: ResolvedEntry): CommandSpec {
   // Payload 提取
   let payload: Record<string, any> | undefined;
 
-  if (['POST', 'PUT', 'PATCH'].includes(entry.method) && entry.paramsRaw.length > 1) {
-    const payloadArg = entry.paramsRaw[1];
+  // 优先使用从函数签名提取的 TS 类型
+  if (entry.payloadType) {
     payload = {
-      _raw: { type: 'any', required: true, description: `请求体: ${payloadArg}` },
+      _type: entry.payloadType,
+      _source: 'function-signature',
     };
+    // 同时检查是否有内联 payload
+    if (entry.payloadInline && Object.keys(entry.payloadInline).length > 0) {
+      for (const [key, val] of Object.entries(entry.payloadInline)) {
+        payload[key] = { type: 'any', required: true, description: `内联值: ${val}` };
+      }
+    }
+  } else if (entry.payloadInline && Object.keys(entry.payloadInline).length > 0) {
+    // JS 项目：只有内联对象字面量，无类型名
+    payload = { _source: 'inline-object' };
+    for (const [key, val] of Object.entries(entry.payloadInline)) {
+      payload[key] = { type: 'any', required: true, description: `${val}` };
+    }
+  } else if (['POST', 'PUT', 'PATCH'].includes(entry.method) && entry.paramsRaw.length > 1) {
+    // 回退：从原始参数中提取
+    const rawArgs = entry.paramsRaw.filter(a => a && a !== entry.url && !a.includes('url') && !a.match(/^['"`]/));
+    if (rawArgs.length > 0) {
+      payload = {
+        _raw: { type: 'any', required: true, description: `请求体参数: ${rawArgs.join(', ')}` },
+      };
+    }
   }
 
   const description = generateDescription(entry.url, entry.method);
@@ -92,19 +112,24 @@ function resolvedToCommand(entry: ResolvedEntry): CommandSpec {
 function unresolvedToCommand(entry: UnresolvedEntry): CommandSpec {
   const params: ParamMeta[] = [];
 
-  // 尝试从 expression 中提取 hints
   const expr = entry.expression;
   const urlMatch = expr.match(/['"`]([^'"`]*\/[^'"`]*)['"`]/);
   const tentativeUrl = urlMatch ? urlMatch[1] : `[${entry.reason}]`;
+
+  let descSuffix = '';
+  if (entry.payloadType) {
+    descSuffix = ` | payload类型: ${entry.payloadType}`;
+  }
 
   return {
     url: tentativeUrl,
     method: entry.method || 'UNKNOWN',
     params,
-    description: `[待 AI 解析] ${entry.reason}: ${entry.expression.slice(0, 100)}`,
+    description: `[待 AI 解析] ${entry.reason}: ${entry.expression.slice(0, 100)}${descSuffix}`,
     sourceFile: entry.sourceFile,
     lineNumber: entry.line,
     snippet: entry.snippet,
+    payload: entry.payloadType ? { _type: entry.payloadType, _source: 'function-signature' } : undefined,
     resolved: false,
   };
 }

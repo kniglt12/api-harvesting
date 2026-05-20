@@ -13,6 +13,8 @@ export interface ResolvedEntry {
   paramsRaw: string[];
   snippet: string;
   imports: Record<string, string>;
+  payloadType?: string;           // 请求体参数的 TS 类型名（从函数签名提取）
+  payloadInline?: Record<string, any>; // 内联 payload 结构（非类型引用而是字面量）
 }
 
 /** 未解析原因 */
@@ -33,6 +35,8 @@ export interface UnresolvedEntry {
   snippet: string;                  // 周围代码上下文（15 行）
   method: string;                   // 如果可推断 HTTP 方法
   hints: string[];                  // 给 AI 的线索
+  payloadType?: string;             // 请求体参数的 TS 类型名（从函数签名提取）
+  payloadInline?: Record<string, any>; // 内联 payload 结构
 }
 
 // ============================================================
