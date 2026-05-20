@@ -713,6 +713,44 @@ function extractPayloadFieldsFromCallers(
 /**
  * Reduce 阶段：合并 AI 语义分析结果 + 自动解析 TS 类型定义
  */
+function sanitizeUrl(url: string): string {
+  if (!url || url.startsWith('[')) return url;
+  let cleaned = url
+    // 去除 encodeURIComponent/decodeURIComponent 包裹
+    .replace(/\{encodeURIComponent\(([^)]+)\)\}/g, '{$1}')
+    .replace(/\{decodeURIComponent\(([^)]+)\)\}/g, '{$1}')
+    // 去除 slugify 包裹
+    .replace(/\{slugify\(([^)]+)\)\}/g, '{$1}')
+    // 简化复合属性访问: ajaxify.data.x → x, data.x → x, app.user.uid → uid
+    .replace(/\{ajaxify\.data\.(\w+)\}/g, '{$1}')
+    .replace(/\{app\.user\.(\w+)\}/g, '{$1}')
+    .replace(/\{data\.(\w+)\}/g, '{$1}')
+    // 清理变量名：a.b.c.d → 取最后一段非数字部分
+    .replace(/\{([^}]+)\}/g, (_m: string, name: string) => {
+      // 去除 encodeURIComponent / slugify 等函数调用
+      let cleaned = name.replace(/^(?:encodeURIComponent|decodeURIComponent|slugify)\((.+)\)$/, '$1');
+      // 取链式访问的最后一段: a.b.c → c, 但保留数字索引后的属性 (如 $el[0] 取属性)
+      const parts = cleaned.split('.');
+      const last = parts[parts.length - 1];
+      // 只保留字母数字和下划线
+      cleaned = last.replace(/[^a-zA-Z0-9_]/g, '');
+      return `{${cleaned}}`;
+    });
+  return cleaned;
+}
+
+const VALID_HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+
+function matchesDenoise(cmd: any, pattern: string): boolean {
+  return (
+    (cmd.sourceFile || '').replace(/\\/g, '/').includes(pattern) ||
+    (cmd.description || '').includes(pattern) ||
+    (cmd.snippet || '').includes(pattern) ||
+    (cmd.url || '').includes(pattern) ||
+    (cmd.method || '').includes(pattern)
+  );
+}
+
 export async function runResolver(projectPath: string = 'temp_repo') {
   const mapPath = path.join(projectPath, 'audit-results', 'command-map.json');
   const semanticsDir = path.join(projectPath, 'audit-results', 'resolved_semantics');
@@ -727,10 +765,75 @@ export async function runResolver(projectPath: string = 'temp_repo') {
   let updatedResolved: any[] = [...(apiMap.resolved || [])];
   let updatedUnresolved: any[] = [...(apiMap.unresolved || [])];
 
-  // AI 语义合并（如果有 chunk_vars.json 文件）
+  // ---- 预处理：URL 清洗 + 方法标准化 + 去除非 HTTP 方法 ----
+  for (const cmd of updatedResolved) {
+    cmd.url = sanitizeUrl(cmd.url);
+    // DEL → DELETE (NodeBB api.del 约定)
+    if (cmd.method === 'DEL') cmd.method = 'DELETE';
+  }
+  for (const cmd of updatedUnresolved) {
+    cmd.url = sanitizeUrl(cmd.url);
+    if (cmd.method === 'DEL') cmd.method = 'DELETE';
+  }
+  // 移除所有非 HTTP 方法的误报（ATTR/FIND/DATA/HASCLASS/PREV/IS/METHOD 等来自 jQuery）
+  const beforeMethodFilter = updatedResolved.length;
+  updatedResolved = updatedResolved.filter((cmd: any) => VALID_HTTP_METHODS.has(cmd.method));
+  const removedNonHttp = beforeMethodFilter - updatedResolved.length;
+  if (removedNonHttp > 0) {
+    console.log(`  Removed ${removedNonHttp} non-HTTP method entries (ATTR/FIND/DATA/HASCLASS/PREV/IS/METHOD)`);
+  }
+
+  // ---- 预处理：对无路径前缀的 URL 检查是否为误报 ----
+  const beforeNoSlash = updatedResolved.length;
+  updatedResolved = updatedResolved.filter((cmd: any) => {
+    const url = cmd.url || '';
+    const s = cmd.snippet || '';
+    const isGetLike = cmd.method === 'GET' || cmd.method === 'DELETE';
+
+    // 外部 URL（含协议头）保留
+    if (/^https?:\/\//.test(url)) return true;
+
+    // URL 不以 / 或 [ 开头，大概率是 components.get() / Settings.get() / params.get() 等误报
+    if (!url.startsWith('/') && !url.startsWith('[') && isGetLike) {
+      // components.get / Settings.get / Map.get / jQuery .get(0) / .map(...).get()
+      if (s.includes('components.get(') || s.includes('Settings.get(') ||
+          s.match(/\.get\(\d+\)/) || s.match(/\.map\(.*\)\.get\(/) ||
+          s.match(/\w+\.get\(0\)/)) {
+        return false;
+      }
+      // URLSearchParams 操作: params.get()/params.delete()/params.has()
+      if (s.match(/params\.(get|delete|has)\(/)) {
+        return false;
+      }
+      // Response headers 访问: headers.get()
+      if (s.match(/headers\.get\(/)) {
+        return false;
+      }
+      // JavaScript Map/Set 操作
+      if (s.match(/spinnerClasses\.get\(/) || s.match(/labels\.get\(/) || s.match(/charts\.get\(/)) {
+        return false;
+      }
+      // document.getElementById 或其他 DOM 操作
+      if (s.match(/document\.getElementById\(/) || s.match(/\.getAttribute\(/)) {
+        return false;
+      }
+      // 单节 URL（不含 / 或 .）在 snippet 中没有 api.get / $.get / fetch 模式 → 误报
+      if (!/[\/\.]/.test(url) && !s.match(/api\.(get|post|put|del|patch)\(/) && !s.match(/\$\.get\(/) && !s.includes('fetch(')) {
+        return false;
+      }
+    }
+    return true;
+  });
+  const removedNoSlash = beforeNoSlash - updatedResolved.length;
+  if (removedNoSlash > 0) {
+    console.log(`  Removed ${removedNoSlash} no-slash entries (components/Settings/URLSearchParams/Map/headers/DOM access)`);
+  }
+
+  // AI 语义合并（如果有 resolved_semantics 目录）
+  let allSemantics: any[] = [];
   if (existsSync(semanticsDir)) {
     const files = readdirSync(semanticsDir).filter((f: string) => f.endsWith('.json'));
-    const allSemantics: any[] = files.map((file: string) => {
+    allSemantics = files.map((file: string) => {
       return JSON.parse(readFileSync(path.join(semanticsDir, file), 'utf8'));
     });
 
@@ -743,14 +846,12 @@ export async function runResolver(projectPath: string = 'temp_repo') {
           const target = rule.target || 'both';
           if (target === 'resolved' || target === 'both') {
             updatedResolved = updatedResolved.filter(
-              (cmd: any) => !(cmd.sourceFile || '').replace(/\\/g, '/').includes(pattern)
-                && !(cmd.description || '').includes(pattern)
+              (cmd: any) => !matchesDenoise(cmd, pattern)
             );
           }
           if (target === 'unresolved' || target === 'both') {
             updatedUnresolved = updatedUnresolved.filter(
-              (cmd: any) => !(cmd.sourceFile || '').replace(/\\/g, '/').includes(pattern)
-                && !(cmd.description || '').includes(pattern)
+              (cmd: any) => !matchesDenoise(cmd, pattern)
             );
           }
         }
@@ -772,12 +873,12 @@ export async function runResolver(projectPath: string = 'temp_repo') {
           } else if (resolution.splits) {
             // 一对多拆分：一个 unresolved 条目拆成多个 resolved
             for (const split of resolution.splits) {
-              const url = split.resolved_url || updatedUnresolved[idx].url;
+              const url = sanitizeUrl(split.resolved_url || updatedUnresolved[idx].url || '');
               updatedResolved.push({ ...updatedUnresolved[idx], ...split, url, resolved: true });
             }
             updatedUnresolved.splice(idx, 1);
           } else {
-            const url = resolution.resolved_url || updatedUnresolved[idx].url;
+            const url = sanitizeUrl(resolution.resolved_url || updatedUnresolved[idx].url || '');
             const resolved = { ...updatedUnresolved[idx], ...resolution, url, resolved: true };
             updatedResolved.push(resolved);
             updatedUnresolved.splice(idx, 1);
@@ -789,7 +890,17 @@ export async function runResolver(projectPath: string = 'temp_repo') {
     // 应用语义增强 (key 格式: "METHOD /url")
     if (sem.enrichments) {
       for (const [key, enrichment] of Object.entries(sem.enrichments) as [string, any][]) {
-        const target = updatedResolved.find((cmd: any) => `${cmd.method} ${cmd.url}` === key);
+        // 精确匹配
+        let target = updatedResolved.find((cmd: any) => `${cmd.method} ${cmd.url}` === key);
+        // 后备：标准化 URL 变量名后匹配（将 URL 中所有 {var} 替换为 _ 做模糊比较）
+        if (!target) {
+          const normalizeUrl = (u: string) => u.replace(/\{[^}]+\}/g, '{}');
+          const normalizedKey = normalizeUrl(key.replace(/^\w+ /, ''));
+          const keyMethod = key.split(' ')[0];
+          target = updatedResolved.find((cmd: any) =>
+            cmd.method === keyMethod && normalizeUrl(cmd.url) === normalizedKey
+          );
+        }
         if (!target) continue;
         if (enrichment.description) target.description = enrichment.description;
       }
@@ -804,7 +915,9 @@ export async function runResolver(projectPath: string = 'temp_repo') {
     const paramNamesArr: string[] = pathVars.map((pv: string) => pv.replace(/[{}]/g, ''));
     const urlParamNames = new Set(paramNamesArr);
     const existingNames = new Set((cmd.params || []).map((p: any) => p.name));
-    const needsRegen = !cmd.params || cmd.params.length === 0 || urlParamNames.size !== existingNames.size;
+    // 检查是否需要重新生成：数量不同 或 参数名与 URL 变量名不匹配
+    const namesMismatch = cmd.params && cmd.params.some((p: any) => !urlParamNames.has(p.name));
+    const needsRegen = !cmd.params || cmd.params.length === 0 || urlParamNames.size !== existingNames.size || namesMismatch;
     if (needsRegen) {
       cmd.params = paramNamesArr.map((name: string) => {
         const type = (cmd.paramTypes as any)?.[name] || 'string';
@@ -918,6 +1031,71 @@ export async function runResolver(projectPath: string = 'temp_repo') {
       const keys = Object.keys(cmd.payload).filter((k: string) => !k.startsWith('_'));
       if (keys.length > 0 && keys.every((k: string) => ['credentials', 'mode', 'cache', 'redirect', 'headers'].includes(k))) {
         delete cmd.payload;
+      }
+    }
+  }
+
+  // ---- 最终去重：同 URL + 同 method 只保留一条（优先保留有业务描述的） ----
+  const finalSeen = new Map<string, any>();
+  for (const cmd of updatedResolved) {
+    const key = `${cmd.method}:${cmd.url}`;
+    const existing = finalSeen.get(key);
+    if (!existing) {
+      finalSeen.set(key, cmd);
+    } else {
+      // 保留描述更好的那条
+      const isTemplateDesc = (d: string) => /^(获取|删除|更新|提交|PUT |POST |DELETE |GET |DEL ):/.test(d || '');
+      const newGood = !isTemplateDesc(cmd.description);
+      const oldGood = !isTemplateDesc(existing.description);
+      if (newGood && !oldGood) {
+        finalSeen.set(key, cmd);
+      }
+    }
+  }
+  updatedResolved = [...finalSeen.values()];
+
+  // ---- 最终清理：替换仍为模板格式的描述 ----
+  for (const cmd of updatedResolved) {
+    // 先清洗描述文本中的 URL（去除 encodeURIComponent 等残留）
+    if (cmd.description) {
+      cmd.description = cmd.description
+        .replace(/\{encodeURIComponent\(([^)]+)\)\}/g, '{$1}')
+        .replace(/\{slugify\(([^)]+)\)\}/g, '{$1}')
+        .replace(/\{ajaxify\.data\.(\w+)\}/g, '{$1}')
+        .replace(/\{app\.user\.(\w+)\}/g, '{$1}')
+        .replace(/\{data\.(\w+)\}/g, '{$1}');
+    }
+
+    if (!cmd.description || /^(获取|删除|更新|提交|PUT |POST |DELETE |GET |DEL ):/.test(cmd.description || '')) {
+      const method = cmd.method || 'GET';
+      const url = cmd.url || '';
+      let bestDesc = '';
+      // 查找所有 chunk 的 enrichments
+      for (const sem of allSemantics) {
+        if (!sem.enrichments) continue;
+        for (const [key, enrichment] of Object.entries(sem.enrichments) as [string, any][]) {
+          if (!enrichment.description) continue;
+          // 尝试标准化匹配
+          const normalize = (u: string) => u.replace(/\{[^}]+\}/g, '{}');
+          const keyMethod = key.split(' ')[0];
+          const keyUrl = key.slice(keyMethod.length + 1);
+          if (keyMethod === method && normalize(keyUrl) === normalize(url)) {
+            bestDesc = enrichment.description;
+            break;
+          }
+        }
+        if (bestDesc) break;
+      }
+      if (bestDesc) {
+        cmd.description = bestDesc;
+      } else {
+        // 回退：从 cleaned URL 生成更合理的描述
+        const actionMap: Record<string, string> = { GET: '获取', POST: '创建', PUT: '更新', PATCH: '更新', DELETE: '删除', HEAD: '检查' };
+        const action = actionMap[method] || method;
+        const pathOnly = url.replace(/^\/api/, '').replace(/\/$/, '');
+        if (pathOnly) {
+          cmd.description = `${action}: ${pathOnly}`;
+        }
       }
     }
   }
