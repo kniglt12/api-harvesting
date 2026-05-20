@@ -19,12 +19,8 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 ```
 第一层：宽匹配扫描 (Babel AST)
   ├─ 5 条宽匹配规则 → 标记"这里可能有 API 调用"
-  ├─ 产出：resolved（确定） + unresolved（可疑）
+  ├─ synthesis 统一格式 → command-map.json
   └─ 宁可多报，不可漏报
-
-Synthesis：语义综合
-  ├─ 统一 CommandSpec 结构 → command-map.json
-  └─ URL 参数提取 + payload 标记 + import 映射
 
 预处理层：算法去噪 (纯正则/规则)
   ├─ URL 清洗 + 方法标准化 + 外部URL过滤 + 无斜杠URL过滤
@@ -59,21 +55,14 @@ Synthesis：语义综合
 - `audit-results/scan-resolved.json` — 确定条目
 - `audit-results/scan-unresolved.json` — 可疑条目（待 AI 解析）
 - `audit-results/recon-report.json` — 符号表与环境变量
+- `audit-results/command-map.json` — 综合命令映射（synthesis 统一格式）
 - `audit-results/variable-collection.json` — 类型定义集合
 
-### 阶段 2：语义综合
-
-`synthesis.ts` 将两类条目统一为 `CommandSpec` 结构，写入 `command-map.json`。
-
-- 从 URL 中提取 `{param}` 占位符，匹配 `paramTypes` 确定参数类型
-- 为 payload 生成结构标记（`_type` 待后续展开，`_source` 记录数据来源）
-- 保留源文件、行号、代码片段、import 映射等上下文
-
-**产出：** `audit-results/command-map.json`
+> `workflow.ts` 在扫描完成后自动调用 `synthesis.ts`：提取 URL `{param}` 占位符、匹配 `paramTypes` 确定参数类型、为 payload 生成 `_source` 标记。
 
 ---
 
-### 阶段 3：预处理 & 算法去噪（切块前）
+### 阶段 2：预处理 & 算法去噪（切块前）
 
 **目标**：在 AI 精读之前，用纯算法/正则手段剔除明显噪声，减少 AI 浪费。此阶段不依赖源码语义理解。
 
@@ -92,7 +81,7 @@ Synthesis：语义综合
 
 ---
 
-### 阶段 4：AI 精读（仅处理 unresolved 条目）
+### 阶段 3：AI 精读（仅处理 unresolved 条目）
 
 **目标**：对预处理后仍无法静态确定的条目做精确解析。
 
@@ -151,11 +140,11 @@ Synthesis：语义综合
    - key 必须与 resolved 条目的 `url` 完全一致（精确匹配，非子串）
    - description 需有业务含义，不得为 `"获取: /path"` 模板文本
 
-### 阶段 5：语义综合与合并
+### 阶段 4：语义综合与合并
 
 运行 `npx tsx scripts/resolver.ts [target_project_path]`。
 
-> 算法去噪已在**阶段 3** 完成。Resolver 执行一次轻量复查（捕获可能的遗漏），然后专注于 AI 结果合并与类型解析。
+> 算法去噪已在**阶段 2** 完成。Resolver 执行一次轻量复查（捕获可能的遗漏），然后专注于 AI 结果合并与类型解析。
 
 **处理步骤**：
 
@@ -165,14 +154,14 @@ Synthesis：语义综合
 4. **语义增强**：注入 `enrichments` 业务描述。匹配策略：先精确 `"METHOD /url"`，再 normalized（`{var}` → `{}`）
 5. **参数补全与类型解析**：从 `paramTypes` 重建缺失参数，展开 TS 类型定义（enum/union → values 列表）
 6. **Payload 类型展开**：`resolvePayloadFields` 解析 TS 类型定义 + 调用者追踪（`formData.append` / `Object.entries` 模式提取字段）
-7. **Payload 变量检测复查**：再次检查 POST/PUT/PATCH 无 payload 的条目，标记 `_variablePayload` — 此阶段标记的条目需回到阶段 4 由 AI 处理
+7. **Payload 变量检测复查**：再次检查 POST/PUT/PATCH 无 payload 的条目，标记 `_variablePayload` — 此阶段标记的条目需回到阶段 3 由 AI 处理
 
-### 阶段 6：CLI 与手册生成
+### 阶段 5：CLI 与手册生成
 
 1. **生成手册**：`npx tsx scripts/generate_manual.ts [target_project_path]`
 2. **CLI 验证**：`npx tsx scripts/cli.ts <cmd_name> [key=value]`
 
-### 阶段 7：质量验证（必须执行）
+### 阶段 6：质量验证（必须执行）
 
 手册生成后，必须逐项验证以下规则，确保产出质量：
 
