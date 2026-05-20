@@ -43,11 +43,36 @@ for (const spec of (apiMap.resolved || [])) {
 
   // Payload 显示
   const payloadFields: Record<string, any> = spec.payload || {};
-  const hasRealFields = Object.entries(payloadFields).some(([k]) => !k.startsWith('_'));
-  if (hasRealFields) {
+  const source = payloadFields._source;
+  const hasRealFields = Object.entries(payloadFields).some(([k]) => !k.startsWith('_') && k !== 'description');
+
+  if (source === 'toggle-action' || payloadFields._empty) {
+    // Toggle/action 操作，无实际 payload
+    const note = payloadFields.description ? ` (${payloadFields.description})` : '';
+    md += `- **请求体 (Payload)**: 无请求体 — toggle 操作，由 URL + method 确定行为${note}\n`;
+  } else if (source === 'traced-variable') {
+    // AI 追踪到的变量构造
+    const varName = payloadFields._variableName || 'unknown';
+    const serialized = payloadFields._serialized || '';
+    md += `- **请求体 (Payload)**: 由变量 \`${varName}\` 传入`;
+    if (serialized) md += ` (来源: ${serialized})`;
+    if (payloadFields.description) md += ` — ${payloadFields.description}`;
+    md += '\n';
+    if (hasRealFields) {
+      for (const [key, field] of Object.entries(payloadFields) as [string, any][]) {
+        if (key.startsWith('_') || key === 'description') continue;
+        let typeDesc = field.type || 'any';
+        if (field.values && field.values.length > 0) {
+          typeDesc += ` — 可选值: \`${field.values.join('` | `')}\``;
+        }
+        const required = field.required !== false ? '必填' : '可选';
+        md += `  - \`${key}\` (${typeDesc}, ${required}): ${field.description || ''}\n`;
+      }
+    }
+  } else if (hasRealFields) {
     md += `- **请求体 (Payload)**:\n`;
     for (const [key, field] of Object.entries(payloadFields) as [string, any][]) {
-      if (key.startsWith('_')) continue;
+      if (key.startsWith('_') || key === 'description') continue;
       let typeDesc = field.type || 'any';
       if (field.values && field.values.length > 0) {
         typeDesc += ` — 可选值: \`${field.values.join('` | `')}\``;

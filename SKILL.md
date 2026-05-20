@@ -96,8 +96,13 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
    - **直接解析**：提供 `resolved_url` + `method`，条目移入 resolved
    - **别名合并**：提供 `alias_to`（如 `"GET /user/me"`）+ `denoise_action: "remove"`，条目从 unresolved 移除（不新增，避免重复）
    - **一对多拆分**：提供 `splits: [{resolved_url, method}, ...]`，一个条目拆成多个 resolved
+   - **Payload 变量追踪**（随读随改）：对于 `_variablePayload` / `_undetected` 标记的条目，AI 必须读取源文件追踪变量构造：
+     - 如果 `api.post(url, {})` 或 `api.put(url)` 无第二参数 → 标记为 toggle 操作（`_source: "toggle-action"`, `_empty: true`）
+     - 如果 `api.put(url, someVar)` → 向上追踪 `someVar` 的赋值表达式，提取字段名和类型
+     - 序列化表单（`form.serializeObject()`）→ 标注 `_serialized` 来源，字段由表单动态定义
+     - **禁止**标记为"需人工确认"然后跳过 — AI 必须自己完成追踪
 
-   **`enrichments`** — 按 URL 精确匹配注入语义描述：
+   **`enrichments`** — 按 URL 精确匹配注入语义描述（先精确匹配，再 normalized 匹配）：
    ```json
    "/recruitments/{rid}": {
      "description": "按招募 ID 获取招募详情（名称、截止时间等）"
@@ -108,11 +113,16 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 
 ### 阶段 3：语义综合与合并
 
-运行 `npx tsx scripts/resolver.ts [target_project_path]`，自动：
-- **去噪**：根据 `denoise_rules` 剔除冗余条目
-- **合并**：将 AI 解析的 unresolved → resolved 回填到主 command-map
-- **去重**：同 URL + 同 method 的去重
-- **语义增强**：注入 AI 推断的业务描述
+运行 `npx tsx scripts/resolver.ts [target_project_path]`，自动执行以下处理步骤：
+
+1. **URL 清洗**：去除 `encodeURIComponent()` / `decodeURIComponent()` / `slugify()` 包装，简化复合属性访问（`ajaxify.data.uid` → `uid`, `a.b.c` → `c`）
+2. **方法标准化**：`DEL` → `DELETE`；移除非 HTTP 方法（`ATTR`, `FIND`, `DATA`, `SERIALIZE` 等）
+3. **去噪**：根据 `denoise_rules` 剔除冗余条目。**去噪匹配覆盖 5 个字段**：`sourceFile`, `description`, `snippet`, `url`, `method`（不限于 description）
+4. **合并**：将 AI 解析的 unresolved → resolved 回填到主 command-map
+5. **去重**：同 URL + 同 method 去重，优先保留有业务描述的非模板条目
+6. **语义增强**：注入 AI 推断的业务描述。Enrichment 匹配策略：先精确匹配 `"METHOD /url"`，再 normalized 匹配（`{var}` → `{}` 替换后匹配）
+7. **参数重建**：URL 清洗后重新生成 params，同时检查名称不匹配（不仅检查数量）
+8. **Payload 补全**：POST/PUT/PATCH 无 payload 的条目，从 snippet 正则检测变量名（`api.put(url, varName)`），标记 `_variablePayload` 供 AI 阶段处理
 
 ### 阶段 4：CLI 与手册生成
 
@@ -123,20 +133,37 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 
 手册生成后，必须逐项验证以下规则，确保产出质量：
 
-1. **POST/PUT/PATCH 必有 payload**：所有 `method` 为 `POST`、`PUT`、`PATCH` 的已解析端点，必须包含 `payload` 字段且至少有一个具体属性（仅有 `_source` / `_type` / `_raw` 标记的不算）。通过源码复核确认无 payload 的端点（如仅依赖 URL path 参数），需在 manual 中标注"无请求体"。
+1. **POST/PUT/PATCH 必有 payload**：所有 `method` 为 `POST`、`PUT`、`PATCH` 的已解析端点，必须包含 `payload` 字段。分类处理：
+   
+   - **Toggle 操作**（`_source: "toggle-action"`, `_empty: true`）：`api.post(url)` / `api.put(url, {})` / `api.del(url)` 等仅有 URL path + method 决定操作的调用，无需请求体。manual 必须标注"无请求体 — toggle 操作"。
+   - **变量传入**（`_source: "traced-variable"`）：AI 已追踪变量构造来源，manual 必须显示变量名和来源（如 `由变量 replyData 传入 (来源: quickreply.js:85)`）。
+   - **内联对象**（`_source: "inline-object"`）：scanner 直接捕获的字面量对象，字段直接展开。
    
    **Payload 字段必须展开到最基本程度**：不允许 payload 仅显示 `FormData` 或仅有类型名而无字段。必须通过以下策略逐级展开：
    - 第一优先：TS 类型定义解析（`resolvePayloadFields` — 展开 interface/type alias 字段）
    - 第二兜底：调用者追踪（搜索项目中所有调用该 API 封装函数的文件，从 `formData.append("key", value)` / `Object.entries({...})` 等数据构造模式中提取字段名与类型）
+   - 第三兜底：AI 变量追踪（读取源文件中变量赋值的右侧表达式，提取字段名）
    - 验证标准：每个展开的 payload 字段必须有 `type`（非 `any`）和 `description`；对于可推断 enum 值的字段（如 `is_quick` → `"true" | "false"`），应有 `values` 列表。
 
 2. **unresolved 清空**：`command-map.json` 中 `unresolved` 数组应为空 — 所有条目必须经 AI 解析或标记为 denoise/alias 移除。
 
-3. **URL 格式规范**：所有 `url` 不得包含 `[UNRESOLVED]`、`[variable_url]`、`[config_object]` 等占位符；动态段统一使用 `{param}` 语法。
+3. **URL 格式规范**：所有 `url` 不得包含：
+   - `[UNRESOLVED]`、`[variable_url]`、`[config_object]` 等占位符
+   - `encodeURIComponent()`、`decodeURIComponent()`、`slugify()` 等 JS 函数包装
+   - 复合属性访问（`ajaxify.data.uid` → `uid`）
+   - 动态段统一使用 `{param}` 语法
 
 4. **description 非空**：每个 resolved 条目的 `description` 必须有业务含义，不得为默认的 `"提交: /path"` / `"获取: /path"` 模板文本。
 
 5. **路径参数必有类型**：URL 含 `{param}` 占位符的端点，`params` 数组不能为空。每个 param 的 `type` 优先使用函数签名中的 TS 类型（如 `Group`、`Step`），再经 resolver 展开为 enum/union 可选值列表（`values: ["web", "ai", ...]`）。无法匹配类型的降级为 `string`。
+
+6. **非 HTTP 方法过滤**：command-map 中不得出现非 HTTP 方法（`ATTR`、`FIND`、`DATA`、`SERIALIZE`、`HOOK` 等）。这些通常是 jQuery 属性读取、Map/Set 操作、钩子系统等误捕获。
+
+7. **外部 API 过滤**：URL 以 `http://` 或 `https://` 开头的为外部第三方 API 调用（如 `fetch('https://api.fontawesome.com', ...)`），不是项目自身后端 API，必须过滤移除。项目自身 API 的 URL 应为相对路径（`/api/...`）。
+
+8. **去噪规则五字段匹配**：denoise 规则匹配 `sourceFile`、`description`、`snippet`、`url`、`method` 五个字段（任意字段匹配即触发）。避免仅匹配 `sourceFile` 导致漏删（如 `components.get()` 仅出现在 snippet 中）。
+
+9. **无变量 payload 标记零残留**：command-map 中不得有 `_variablePayload` 或 `_undetected` 标记残留 — AI 阶段必须全部处理完毕。
 
 ## Schema 规范 — command-map.json 条目结构
 
@@ -153,12 +180,14 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
         { "name": "id", "type": "string", "location": "path", "description": "用户 ID" }
       ],
       "payload": {
+        "_source": "inline-object",
         "name": { "type": "string", "required": true, "description": "用户名" }
       },
       "description": "获取用户详情",
       "sourceFile": "src/api/user.ts",
       "lineNumber": 42,
-      "resolved": true
+      "resolved": true,
+      "paramTypes": { "id": "string" }
     }
   ],
   "unresolved": [
@@ -173,6 +202,17 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
   ]
 }
 ```
+
+**Payload 分类：**
+
+| `_source` | 含义 | 处理方式 |
+|-----------|------|---------|
+| `inline-object` | Scanner 捕获的字面量对象 | 字段直接展开 |
+| `traced-variable` | AI 追踪到的变量构造 | 显示变量名+来源，展开已知字段 |
+| `toggle-action` | 无实际 payload（空对象或无参数） | manual 标注"无请求体" |
+| `callback-body` | 回调函数体中的调用（payload 来自外层函数参数） | 追踪参数来源 |
+
+**paramTypes** — 从函数签名提取的参数类型映射（`{ paramName: typeName }`），用于后续 TS 类型展开为 enum/union 值。
 
 ## CLI 使用
 

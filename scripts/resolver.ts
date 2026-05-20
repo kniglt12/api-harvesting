@@ -790,8 +790,8 @@ export async function runResolver(projectPath: string = 'temp_repo') {
     const s = cmd.snippet || '';
     const isGetLike = cmd.method === 'GET' || cmd.method === 'DELETE';
 
-    // 外部 URL（含协议头）保留
-    if (/^https?:\/\//.test(url)) return true;
+    // 外部 URL（含协议头）不是项目自身 API，移除
+    if (/^https?:\/\//.test(url)) return false;
 
     // URL 不以 / 或 [ 开头，大概率是 components.get() / Settings.get() / params.get() 等误报
     if (!url.startsWith('/') && !url.startsWith('[') && isGetLike) {
@@ -1031,6 +1031,53 @@ export async function runResolver(projectPath: string = 'temp_repo') {
       const keys = Object.keys(cmd.payload).filter((k: string) => !k.startsWith('_'));
       if (keys.length > 0 && keys.every((k: string) => ['credentials', 'mode', 'cache', 'redirect', 'headers'].includes(k))) {
         delete cmd.payload;
+      }
+    }
+  }
+
+  // ---- 补充 POST/PUT/PATCH 缺失的 payload 标记 ----
+  // scanner 只能捕获内联对象字面量，变量引用（如 api.put(url, userData)）会漏掉
+  for (const cmd of updatedResolved) {
+    if (!['POST', 'PUT', 'PATCH'].includes(cmd.method)) continue;
+    if (cmd.payload) continue; // 已有 payload
+    const s = (cmd.snippet || '').replace(/\\r\\n/g, ' ').replace(/\\n/g, ' ');
+
+    // 在 snippet 中找对应 method 的 api 调用
+    const apiMethod = cmd.method === 'PATCH' ? 'patch' : cmd.method === 'POST' ? 'post' : 'put';
+    // 匹配: api.put/post(url, <第二参数>, [可选回调])
+    const patterns = [
+      // api.put(url, varName).then 或 api.put(url, varName, callback)
+      new RegExp(`api\\.${apiMethod}\\([^,]+,\\s*(\\w+)`),
+      // api.put(url, {object}).then
+      new RegExp(`api\\.${apiMethod}\\([^,]+,\\s*(\\{[^}]*\\})`),
+      // api.put(url, data).catch
+      new RegExp(`api\\.${apiMethod}\\([^,]+,\\s*(\\w+)`),
+    ];
+
+    for (const pat of patterns) {
+      const m = s.match(pat);
+      if (m) {
+        const arg = m[1];
+        // 排除空对象/空字符串/回调函数名
+        if (arg === '{}' || arg === "''" || arg === '""' || arg === 'function' || arg === 'callback') continue;
+        if (arg === 'err' || arg === 'alerts' || arg === 'undefined') continue;
+        if (/^(function|callback|err|alerts)$/.test(arg)) continue;
+        cmd.payload = arg.startsWith('{')
+          ? { _source: 'inline-object', description: '内联对象，需人工确认具体字段' }
+          : { _variablePayload: true, _variableName: arg, description: `请求体由变量 ${arg} 传入，需人工确认具体字段结构` };
+        break;
+      }
+    }
+
+    // 如果 snippet 中没找到（snippet 可能不包含调用行），标记为"缺失"
+    if (!cmd.payload) {
+      // 是 toggle 类操作（follow/bookmark/state/read/pin）则真的是无 payload
+      const isToggle = /\/(follow|bookmark|state|read|pin|unread)\b/.test(cmd.url || '');
+      if (!isToggle) {
+        cmd.payload = {
+          _undetected: true,
+          description: 'Payload 未被 scanner 捕获（变量引用或跨行构造），需人工确认',
+        };
       }
     }
   }
