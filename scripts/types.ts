@@ -29,6 +29,13 @@ export interface ApiSpec {
   };
 }
 
+export interface SymbolTable {
+  baseUrl: string;
+  constants: Record<string, any>;
+  types: Record<string, string>;
+  enums: Record<string, string[]>;
+}
+
 export interface ApiMap {
   globalConfig: {
     baseUrl?: string;

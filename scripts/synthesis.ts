@@ -24,10 +24,14 @@ export function synthesizeCommandMap(auditData: any, symbolMap: any, projectPath
 
     if (!url) {
       const urlMatch = ep.expression.match(/url:\s*['"`](.*?)['"`]/);
-      if (urlMatch) url = urlMatch[1];
+      if (urlMatch) {
+        url = urlMatch[1];
+      } else {
+        // [AI 驱动修复] 如果 URL 是变量或三元表达式，不要丢弃！
+        // 标记为动态 URL，并将整个 Snippet 交给阶段 3/4 的 AI 去溯源分析。
+        url = `[DYNAMIC_${path.basename(ep.file)}_L${ep.line}]`;
+      }
     }
-
-    if (!url) return;
 
     if (!ep.method) {
         const methodMatch = ep.expression.match(/method:\s*['"](\w+)['"]/);
@@ -74,23 +78,47 @@ export function synthesizeCommandMap(auditData: any, symbolMap: any, projectPath
         });
     }
 
-    if (ep.paramsRaw && ep.paramsRaw.length > 1) {
-        // usually the second argument is the payload or config
-        const payloadArg = ep.paramsRaw[1];
-        if (['POST', 'PUT', 'PATCH', 'EMIT'].includes(method)) {
-            params.push({
-                name: 'payload',
-                type: 'any',
-                location: 'body',
-                description: `Payload: ${payloadArg}`
-            });
-        } else if (method === 'GET' && payloadArg) {
-            params.push({
-                name: 'query',
-                type: 'any',
-                location: 'query',
-                description: `Query/Config: ${payloadArg}`
-            });
+    if (ep.paramsRaw && ep.paramsRaw.length > 0) {
+        const firstArg = ep.paramsRaw[0];
+        
+        // If it's a config object like { url, method, data, params }
+        if (firstArg.trim().startsWith('{')) {
+            const dataMatch = firstArg.match(/data:\s*(\w+)/);
+            if (dataMatch && ['POST', 'PUT', 'PATCH'].includes(method)) {
+                params.push({
+                    name: 'payload',
+                    type: 'any',
+                    location: 'body',
+                    description: `Payload: ${dataMatch[1]}`
+                });
+            }
+            const queryMatch = firstArg.match(/params:\s*(\w+)/);
+            if (queryMatch) {
+                params.push({
+                    name: 'query',
+                    type: 'any',
+                    location: 'query',
+                    description: `Query/Config: ${queryMatch[1]}`
+                });
+            }
+        } else if (ep.paramsRaw.length > 1) {
+            // Traditional positional arguments
+            const payloadArg = ep.paramsRaw[1];
+            if (['POST', 'PUT', 'PATCH', 'EMIT'].includes(method)) {
+                params.push({
+                    name: 'payload',
+                    type: 'any',
+                    location: 'body',
+                    description: `Payload: ${payloadArg}`
+                });
+            } else if (method === 'GET' && payloadArg) {
+                params.push({
+                    name: 'query',
+                    type: 'any',
+                    location: 'query',
+                    description: `Query/Config: ${payloadArg}`
+                });
+            }
         }
     }
 

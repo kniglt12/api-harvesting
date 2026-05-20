@@ -1,99 +1,129 @@
 ---
 name: api-harvesting
-description: 当你需要了解项目的完整 API 表面、识别隐藏或未文档化的接口，或梳理前后端通信时使用。
+description: 从前端源码中提取、分析和综合后端 API 规范。当需要了解项目 API 表面、识别隐藏接口、梳理前后端通信或执行安全审计时使用。
 ---
 
-# API 收割与全面总结
+# API 收割 (API Harvesting)
 
-此技能提供了一个高保真的工作流，用于从前端源代码中提取、分析和综合后端 API 规范。它旨在做到详尽无遗，不仅捕获标准 REST 调用，还捕获自定义包装器和环境驱动的配置。
+此技能提供一个高保真工作流，从前端源码中 100% 提取后端通信面，并生成具备业务语义的 API 手册。
 
 ## 核心原则
-- **详尽性**：漏掉一个“影子 API”都可能成为安全风险。目标是找到 100% 的外部通信面。
-- **绝对准确性声明 (Zero Hallucination)**：所有提取的接口、参数、枚举值和业务逻辑推断**必须具备 100% 的代码依据**。Agent（你）绝对不能凭借通用预训练知识进行猜想或凭空推断。任何无法从 AST 或通过 `grep_search` 在源代码中明确证实的参数选项，必须标记为“未知”，绝不可编造。
-- **通用工具**：`lib/` 中的工具必须是无状态且参数驱动的。
-- **工作区数据**：所有项目特定的结果（JSON、手册、临时文件）必须保存在工作区的 `audit-results/` 文件夹中。
 
-## 改进的工作流
+- **详尽性**：漏掉一个"影子 API"都可能成为风险。目标是 100% 覆盖。
+- **绝对准确性 (Zero Hallucination)**：所有提取结果必须具备 100% 代码依据。严禁凭空推断参数或枚举值。无法证实的参数必须标记为"未知"。
+- **工作区隔离**：所有产物（JSON、手册、临时文件）必须保存在项目根目录的 `audit-results/` 文件夹中。
+- **严格按步骤执行**，不可跳步。
 
-### 阶段 1：全局侦察
-- 使用 `lib/recon.ts` 扫描 `.env` 文件、常量和配置工具。
-- 检测 `BASE_URL`、`API_ROOT` 以及特定环境的端点（Vite、Webpack 等）。
-- 输出：`audit-results/recon-report.json`。
+## 工作流
 
-### 阶段 2：原子提取与高级扫描
-- 使用 `lib/scanner.ts` 进行基于 AST 的分析。
-- 捕获标准（如 axios.get）和自定义（如 http.postFormData、socket.emit）方法模式。
-- 处理模板字面量（例如，`/user/${id}` -> `/user/{id}`）。
+### 阶段 1：集成扫描 (Integrated Scan)
 
+单次遍历源码，同时完成环境侦察（识别 `.env`、常量、`BASE_URL`）与 API 原子提取（捕获 `request`/`axios`/`fetch` 调用并关联 TS 类型）。
 
-### 阶段 3：AI 驱动的 100% 纯净变量与枚举提取 (无语义推断)
-- **目标**：彻底查清每个接口需要传什么参数、参数的类型是什么、如果是状态字段（如 state/filter）它的可选枚举值到底有哪些。
-- **操作步骤 (Agent SOP)**：
-  1. 运行 `npx tsx <skill_path>/lib/prepare_agent_chunks.ts [target_project_path]` 将提取出的 JSON 字典切分为多个小的 Chunk 文件 (存放于 `audit-results/chunks/`)。
-  2. Agent（你）需要主动读取这些 `chunk_X.json` 文件。
-  3. **绝对禁止**在这一阶段推断任何业务逻辑！你只是一个“找代码”机器。通过阅读 AST 切片数据，顺藤摸瓜（使用 `grep_search` 或追踪 AST），在源码中把 `payload` 里的动态变量和所有枚举值全部找出。
-  4. 生成一份包含完整 Payload 结构、变量类型和确凿 Enum 选项的数据字典，保存至 `audit-results/resolved_semantics/chunk_X_vars.json`。所有的枚举值必须附带代码文件溯源（绝对不允许幻觉编造）。
+- **执行**：`npx tsx scripts/workflow.ts [target_project_path]`
+- **约束**：
+  - 尊重 `.gitignore`，严格排除 `node_modules`、`dist`、`build`。
+  - 对大文件（>2000行）使用分页读取喂给扫描器。
+- **产出**：
+  - `audit-results/recon-report.json`: 符号表与配置。
+  - `audit-results/command-map.json`: 初始 API 表面。
+  - `audit-results/variable-collection.json`: 关联的类型定义。
 
-### 阶段 4：AI 驱动的业务逻辑推断与语义综合
-- **目标**：在阶段 3 提供了 100% 准确的接口全貌后，再进行“业务逻辑推断”。
-- **操作步骤 (Agent SOP)**：
-  1. Agent（你）接手阶段 3 产出的 `chunk_X_vars.json` 字典。
-  2. 凭借强大的语义判断能力，综合接口的 URL、请求方法、完全解析出的 Payload 结构以及源码上下文，来准确推断该接口的真实业务含义。
-  3. 严格遵循以下结构输出每个接口，严禁分类或包含 Chunk 名称。直接平铺输出每一条接口：
-     - **接口路径**: `/api/example`
-     - **请求方法**: `GET/POST/...`
-     - **业务逻辑**: 结合上下文推断出的具体业务作用。
-     - **参数说明**: 列表形式说明每个参数。
-     - **完整示例**: 提供一个代码块形式的完整调用示例（如包含 URL 和 Payload 的 JSON/HTTP/cURL 请求）。
-  4. 将推断后的高质量 Markdown 说明格式化，并追加到最终的 `FINAL_AI_ANALYZED_MANUAL.md` 手册中。
-  5. 循环阶段 3 和 4 的步骤，直到所有 Chunk 分析完毕。
+### 阶段 2：AI 驱动的变量与枚举解析
 
-## CLI 执行
-审计完成后，你可以通过以下方式调用任何 API：
-```bash
-npx tsx <skill_path>/lib/cli.ts <cmd_name> [key=value] [key:=json]
+**目标**：查清每个接口的确切参数、类型及可选枚举值，并消除所有动态占位符。
+
+**操作步骤**：
+
+1. **数据切分**：运行 `npx tsx scripts/prepare_agent_chunks.ts [target_project_path]`，将 command-map.json 切分为适合 Agent 一次阅读的 JSON 小块。
+2. **符号溯源与去噪**：
+   - **区分定义与调用**：判别每个条目是"接口定义处"（如 `src/api/`）还是"接口调用处"（如 `src/store/`）。
+   - **动态端点闭环**：对于标记为 `[DYNAMIC_...]` 的条目，检查该文件头部的导入语句，锁定被调用函数的来源，跳转解析找到真正的 URL 和方法。如果该 DYNAMIC 条目只是对已识别接口的调用，将其标记为 `alias` 并关联至主接口，或在最终合成中剔除。
+   - **负载结构提取**：溯源 TS 接口，提取 Payload 结构：
+     - **保留可选性**：明确区分必填与非必填字段（使用 `required: true/false` 或保留 `?` 标识）。
+     - **完整性**：禁止"总结式"提取，必须列出代码中定义的所有字段。
+     - **联合类型处理**：对于 `A | B` 类型的 Payload，必须在字典中完整保留其分支逻辑。
+   - **严禁推断业务逻辑**：所有枚举值必须附带代码文件溯源。
+3. **生成字典**：保存至 `audit-results/resolved_semantics/chunk_X_vars.json`。
+
+**Schema 规范 — `command-map.json` 条目结构**：
+
+每个 API 条目必须严格遵守字段分离原则，**禁止**将请求体混入 `params`：
+
+```jsonc
+{
+  "cmd.name": {
+    "url": "/path/{id}",           // 含路径参数占位符
+    "method": "POST",
+    "params": [                    // 仅存放 path / query 参数
+      {
+        "name": "id",
+        "type": "string",
+        "location": "path",        // "path" | "query"
+        "required": true,
+        "description": "..."
+      }
+    ],
+    "payload": {                   // 独立顶层字段，存放请求体结构
+      "field1": {
+        "type": "string",
+        "required": true,
+        "description": "..."
+      },
+      "field2": {
+        "type": "string",
+        "required": false,
+        "enum": ["a", "b"],
+        "description": "..."
+      }
+    },
+    "description": "业务语义描述",
+    "sourceFile": "src/api/xxx.ts",
+    "lineNumber": 42
+  }
+}
 ```
 
-## 可用工具与 CLI 用法
-- **工作流 (`lib/workflow.ts`)**：主入口点。
-  - 用法：`npx tsx <skill_path>/lib/workflow.ts [target_project_path]`
-  - *Agent 动作*：首先运行此命令以生成整个审计数据集。
-- **Agent 数据投喂器 (`lib/prepare_agent_chunks.ts`)**：将 JSON 数据切割为小块，供 Agent 单独分析。
-  - 用法：`npx tsx <skill_path>/lib/prepare_agent_chunks.ts [target_project_path]`
-- **手册生成器 (`lib/generate_manual.ts`)**：(备用) 自动转译 Markdown，但缺乏深度 AI 推理。
-  - 用法：`npx tsx <skill_path>/lib/generate_manual.ts [target_project_path]`
-- **扫描器 (`lib/scanner.ts`)**：基于 AST 的提取逻辑。
-  - 函数：`scanFile(code, filePath, customClients[])`，`detectCustomClients(code)`。
-- **解析器 (`lib/resolver.ts`)**：深度符号与导入追踪。
-  - 函数：`resolveSymbol(name, filePath, projectRoot)`。
-- **API 运行器 (`lib/cli.ts`)**：用于调用已收割 API 的交互式/CLI 工具。
-  - 用法：`npx tsx <skill_path>/lib/cli.ts <cmd_name> [key=value] [key:=json]`
+- GET / DELETE 等无请求体的接口：**省略** `payload` 字段。
+- `params` 为空时写 `[]`，**不得**在其中放入 `location: "body"` 的条目。
 
-## 自我进化与 Agent 自主性（对 Agent 至关重要）
-作为调用此技能的 AI Agent，你应负责维护并**自主升级此技能**。
-如果你发现当前的提取逻辑在目标代码库中遗漏了高度动态、混淆或自定义包装的 API，**切勿退回到手动阅读或忽略遗漏的 API**。相反，你必须升级技能本身：
+### 阶段 3：语义综合
 
-1. **识别模式：** 分析特定的项目代码库，以了解“隐形” API 调用是如何构建的（例如，通过专有 SDK、代理或动态运行时注入）。
-2. **升级 `scanner.ts` / `recon.ts`：** 修改此技能的 `lib/scanner.ts` 中的 AST 遍历逻辑（特别是 `detectCustomClients` 或 `scanFile`），以原生支持新发现的模式。
-3. **验证：** 重新运行该技能的工作流，确保以前遗漏的 API 现在被自动收割。
+**目标**：在准确的数据字典基础上，通过合并与增强生成最终的命令映射。
 
-**你的任务是让工具比你接手时更好。**
+**操作步骤**：
 
-## 阶段 4 综合与质量标准
-在执行 `FINAL_API_MANUAL.md` 的 AI 驱动语义综合时：
-- **安全审计**：必须标记每个端点的潜在安全风险（例如，“缺少 Auth 头”、“URL 中的敏感数据”）。
-- **业务映射**：推断业务目的（例如，“用户个人资料更新”），而不仅仅是列出技术路径。
-- **依赖映射**：将端点链接到使用它们的特定 UI 组件或服务。
+1. **执行合并脚本**：运行 `npx tsx scripts/resolver.ts [target_project_path]`。该脚本扫描 `resolved_semantics/` 下的所有 JSON，原子化执行以下任务：
+   - **去噪**：根据 `denoise_rules` 剔除冗余条目。
+   - **拆分**：将具备多路径逻辑的 DYNAMIC 接口拆分为独立的命令。
+   - **回填**：将 AI 推断的业务描述（`description`）和字段业务含义注入主干。
+2. **全局去噪与去重**：优先保留 `src/api/` 或定义层产生的条目，删除调用层的副本。
+3. **质量审计**：抽样检查 `description`，确保无机械模板残留。
+4. **生成最终 command-map.json**：合并后的命令映射即为最终产出的 API 表面。
 
-## 操作约束
-- **扫描范围**：始终尊重 `.gitignore`。严格排除 `node_modules`、`dist` 和 `.git`。
-- **Token 效率**：对于大于 2000 行的文件，使用外科手术式的带有行范围的 `read_file` 喂给扫描器。
-- **依赖**：执行前确保环境中可使用 `tsx` 或 `ts-node`。
+### 阶段 4：CLI 与手册生成
 
-## 借口与现实对照表
+**目标**：将收割成果转化为可直接交互的命令行工具和文档。
 
-| 借口 | 现实 |
-|--------|---------|
-| “我已经找到主要的了。” | 漏掉一个“影子 API”都可能成为安全风险。详尽无遗是必须的要求。 |
-| “我先跳过认证链。” | 一个无法调用的 API 是一个不完整的发现。你必须知道如何调用它。 |
-| “我会在技能中硬编码项目路径。” | **绝对不行。** 技能必须是可移植的。使用参数和工作区本地存储。 |
+**操作步骤**：
+
+1. **手册生成**：运行 `npx tsx scripts/generate_manual.ts [target_project_path]`，输出 `FINAL_AI_ANALYZED_MANUAL.md`。
+2. **CLI 验证**：使用 `npx tsx scripts/cli.ts <cmd_name> [key=value]` 验证接口连通性。
+3. **占位符清零审计**：在最终 `command-map.json` 中搜索 `[DYNAMIC]`，匹配结果必须为 **0**。若有残留，回到阶段 2 重新溯源。
+
+## CLI 使用方式
+
+```bash
+# 列出所有可用命令
+npx tsx scripts/cli.ts --list
+
+# 查看命令帮助
+npx tsx scripts/cli.ts <cmd_name> --help
+
+# 执行命令
+npx tsx scripts/cli.ts <cmd_name> id=123 key=value
+```
+
+环境变量：
+- `PROJECT_PATH`：目标项目路径（默认为当前目录）
+- `BASE_URL`：API 基础 URL
