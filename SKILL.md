@@ -14,7 +14,7 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 - **工作区隔离**：所有产物保存在项目根目录的 `audit-results/` 文件夹中。
 - **严格按步骤执行**，不可跳步。
 
-## 两层提取架构
+## 提取架构
 
 ```
 第一层：宽匹配扫描 (Babel AST)
@@ -22,10 +22,16 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
   ├─ 产出：resolved（确定） + unresolved（可疑）
   └─ 宁可多报，不可漏报
 
-第二层：AI 精读 (仅处理 unresolved)
+1.5 层：预处理 & 算法去噪 (纯正则/规则)
+  ├─ URL 清洗 + 方法标准化 + 外部URL过滤 + 无斜杠URL过滤
+  ├─ 在 AI 精读之前剔除明显噪声
+  └─ 产出：干净的 unresolved 列表
+
+第二层：AI 精读 (仅处理预处理后的 unresolved)
   ├─ 跨文件变量追踪 → 解析路由表常量
   ├─ SDK 封装展开 → 追踪到最终 HTTP 调用
   ├─ 定义/调用区分 → alias 合并
+  ├─ Payload 变量追踪 → 提取字段名和类型（禁止标记"需人工确认"）
   └─ 产出：完整 API 字典
 ```
 
@@ -52,9 +58,28 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 - `audit-results/command-map.json` — 综合命令映射（含 resolved + unresolved）
 - `audit-results/variable-collection.json` — 类型定义集合
 
-### 阶段 2：AI 精读（仅处理 unresolved 条目）
+### 阶段 2：预处理 & 算法去噪（切块前）
 
-**目标**：对第一层无法静态确定的条目做精确解析。
+**目标**：在 AI 精读之前，用纯算法/正则手段剔除明显噪声，减少 AI 浪费。此阶段不依赖源码语义理解，全部由 `resolver.ts` 的预处理逻辑自动完成。
+
+**在运行 `prepare_agent_chunks.ts` 之前执行**，处理 command-map.json 中 resolved 和 unresolved 的所有条目：
+
+1. **URL 清洗**：去除 `encodeURIComponent()` / `decodeURIComponent()` / `slugify()` 包装，简化复合属性访问（`ajaxify.data.uid` → `uid`, `a.b.c` → `c`）
+2. **方法标准化**：`DEL` → `DELETE`；移除非 HTTP 方法（`ATTR`, `FIND`, `DATA`, `SERIALIZE`, `HOOK` 等 jQuery/Map/Set 误报）
+3. **外部 URL 过滤**：URL 以 `http://` 或 `https://` 开头的第三方 API 调用直接移除（如 `fetch('https://api.fontawesome.com')`），不是项目自身后端 API
+4. **无斜杠 URL 过滤**：URL 不以 `/` 或 `[` 开头的 GET/DELETE 条目，检查 snippet 中是否为 `components.get()` / `Settings.get()` / `Map.get()` / `URLSearchParams.delete()` / `headers.get()` / `.get(0)` / `.map(...).get()` 等误报
+5. **参数重建**：URL 清洗后参数名可能改变（如 `ajaxify.data.uid` → `uid`），检查 params 名称不匹配后重新生成
+6. **Payload 变量检测**：POST/PUT/PATCH 无 payload 的条目，从 snippet 正则提取变量名（`api.put(url, varName)`），标记 `_variablePayload` 供 AI 阶段追踪
+
+**效果**：进入 AI 精读的条目已是算法预筛选后的结果，不包含明显非 API 噪声。
+
+执行方式：`npx tsx scripts/resolver.ts [target_project_path] --preprocess-only`
+
+---
+
+### 阶段 3：AI 精读（仅处理 unresolved 条目）
+
+**目标**：对预处理后仍无法静态确定的条目做精确解析。
 
 **操作步骤**：
 
@@ -111,25 +136,28 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
    - key 必须与 resolved 条目的 `url` 完全一致（精确匹配，非子串）
    - description 需有业务含义，不得为 `"获取: /path"` 模板文本
 
-### 阶段 3：语义综合与合并
+### 阶段 4：语义综合与合并
 
-运行 `npx tsx scripts/resolver.ts [target_project_path]`，自动执行以下处理步骤：
+运行 `npx tsx scripts/resolver.ts [target_project_path]`。
 
-1. **URL 清洗**：去除 `encodeURIComponent()` / `decodeURIComponent()` / `slugify()` 包装，简化复合属性访问（`ajaxify.data.uid` → `uid`, `a.b.c` → `c`）
-2. **方法标准化**：`DEL` → `DELETE`；移除非 HTTP 方法（`ATTR`, `FIND`, `DATA`, `SERIALIZE` 等）
-3. **去噪**：根据 `denoise_rules` 剔除冗余条目。**去噪匹配覆盖 5 个字段**：`sourceFile`, `description`, `snippet`, `url`, `method`（不限于 description）
-4. **合并**：将 AI 解析的 unresolved → resolved 回填到主 command-map
-5. **去重**：同 URL + 同 method 去重，优先保留有业务描述的非模板条目
-6. **语义增强**：注入 AI 推断的业务描述。Enrichment 匹配策略：先精确匹配 `"METHOD /url"`，再 normalized 匹配（`{var}` → `{}` 替换后匹配）
-7. **参数重建**：URL 清洗后重新生成 params，同时检查名称不匹配（不仅检查数量）
-8. **Payload 补全**：POST/PUT/PATCH 无 payload 的条目，从 snippet 正则检测变量名（`api.put(url, varName)`），标记 `_variablePayload` 供 AI 阶段处理
+> 算法去噪已在**阶段 2** 完成。Resolver 执行一次轻量复查（捕获可能的遗漏），然后专注于 AI 结果合并与类型解析。
 
-### 阶段 4：CLI 与手册生成
+**处理步骤**：
+
+1. **轻量复查**：再次执行 URL 清洗 + 方法过滤 + 外部 URL + 无斜杠 URL 检查
+2. **去重**：同 URL + 同 method 去重，优先保留有业务描述的非模板条目
+3. **AI 结果合并**：应用 chunk 中的 `denoise_rules`（5 字段匹配：`sourceFile`、`description`、`snippet`、`url`、`method`）和 `resolutions`，将 AI 解析条目合并到 resolved
+4. **语义增强**：注入 `enrichments` 业务描述。匹配策略：先精确 `"METHOD /url"`，再 normalized（`{var}` → `{}`）
+5. **参数补全与类型解析**：从 `paramTypes` 重建缺失参数，展开 TS 类型定义（enum/union → values 列表）
+6. **Payload 类型展开**：`resolvePayloadFields` 解析 TS 类型定义 + 调用者追踪（`formData.append` / `Object.entries` 模式提取字段）
+7. **Payload 变量检测复查**：再次检查 POST/PUT/PATCH 无 payload 的条目，标记 `_variablePayload` — 此阶段标记的条目需回到阶段 3 由 AI 处理
+
+### 阶段 5：CLI 与手册生成
 
 1. **生成手册**：`npx tsx scripts/generate_manual.ts [target_project_path]`
 2. **CLI 验证**：`npx tsx scripts/cli.ts <cmd_name> [key=value]`
 
-### 阶段 5：质量验证（必须执行）
+### 阶段 6：质量验证（必须执行）
 
 手册生成后，必须逐项验证以下规则，确保产出质量：
 
