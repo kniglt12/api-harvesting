@@ -3,32 +3,47 @@ import * as path from 'path';
 import { glob } from 'glob';
 import { parse } from '@babel/parser';
 import _traverse from '@babel/traverse';
-import { ApiCallContext, ApiMap, SymbolTable } from './types';
+import { ResolvedEntry, UnresolvedEntry, UnresolvedReason, ScanResult, SymbolTable } from './types';
 
 const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
 
+// 非 HTTP 对象黑名单（对其 .get() .post() 调用不标记）
+const NON_HTTP_OBJECTS = new Set([
+  'Map', 'Set', 'Array', 'String', 'Object', 'Number', 'Date', 'Promise',
+  'RegExp', 'WeakMap', 'WeakSet', 'JSON', 'Math', 'Reflect', 'Intl',
+  'console', 'Error', 'document', 'window', 'navigator', 'localStorage',
+  'sessionStorage', 'history', 'location', 'URL', 'URLSearchParams',
+  'FormData', 'Blob', 'File', 'Headers', 'Request', 'Response',
+  'AbortController', 'AbortSignal', 'TextDecoder', 'TextEncoder',
+]);
+
+// HTTP 方法关键词
+const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch', 'head', 'options'];
+
+// URL 路径启发式模式
+const URL_PATH_PATTERNS = [/^\/api\//, /^\/v\d+\//, /^\/rest\//, /^\/graphql/];
+
 /**
- * 集成扫描器：单次遍历完成符号表收集与 API 提取
+ * 两层架构扫描器
+ * 第一层：宽匹配 — 宁可多报不可漏报
+ * Pass 1：构建全局客户端注册表 + 每个文件的 import 映射 + 符号表
+ * Pass 2：用 5 条规则匹配所有 API 调用，分类为 resolved / unresolved
  */
-export async function performIntegratedScan(projectPath: string): Promise<{ apiMap: ApiMap, symbolTable: SymbolTable }> {
-  const files = await glob('**/*.{js,ts,jsx,tsx,vue}', { 
-    cwd: projectPath, 
-    ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/audit-results/**'] 
+export async function performIntegratedScan(projectPath: string): Promise<ScanResult> {
+  const files = await glob('**/*.{js,ts,jsx,tsx,vue,svelte}', {
+    cwd: projectPath,
+    ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/audit-results/**'],
   });
 
-  const symbolTable: SymbolTable = {
-    baseUrl: '',
-    constants: {},
-    types: {},
-    enums: {}
-  };
+  // ============================================================
+  // PASS 1: 构建全局客户端注册表 + 符号表 + 文件 import 映射
+  // ============================================================
+  const globalClients = new Set<string>(['axios', 'fetch']);
+  const symbolTable: SymbolTable = { baseUrl: '', constants: {}, types: {}, enums: {} };
+  const fileImports = new Map<string, Record<string, string>>();
+  const fileCache = new Map<string, string>();
 
-  const apiMap: ApiMap = {
-    globalConfig: {},
-    endpoints: []
-  };
-
-  console.log(`  Scanning ${files.length} files...`);
+  console.log(`  Pass 1: Building global client registry (${files.length} files)...`);
 
   for (const file of files) {
     const fullPath = path.join(projectPath, file);
@@ -36,143 +51,527 @@ export async function performIntegratedScan(projectPath: string): Promise<{ apiM
       let code = await fs.readFile(fullPath, 'utf-8');
       let codeToParse = code;
 
-      // 处理 Vue 文件
-      if (file.endsWith('.vue')) {
+      if (file.endsWith('.vue') || file.endsWith('.svelte')) {
         const scriptMatches = Array.from(code.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g));
         codeToParse = scriptMatches.map(m => m[1]).join('\n');
       }
 
       if (!codeToParse.trim()) continue;
 
+      fileCache.set(file, code);
+
       const ast = parse(codeToParse, {
         sourceType: 'module',
-        plugins: ['typescript', 'jsx']
+        plugins: ['typescript', 'jsx'],
+        errorRecovery: true,
       });
 
-      // 局部上下文
-      const localClients = new Set<string>(['axios', 'fetch', 'api', 'http', 'request']);
+      const imports: Record<string, string> = {};
 
       traverse(ast, {
-        // --- 1. 符号与环境侦察 (Recon) ---
         ImportDeclaration(p) {
           const source = p.node.source.value;
-          if (/request|api|client|service|http|socket/i.test(source)) {
-            p.node.specifiers.forEach(s => localClients.add(s.local.name));
-          }
+          p.node.specifiers.forEach(s => {
+            imports[s.local.name] = source;
+
+            // 如果导入源路径包含 api/request/client/http/service/fetch/axios 关键词
+            if (/api|request|client|http|service|fetch|axios/i.test(source)) {
+              globalClients.add(s.local.name);
+            }
+          });
         },
+
         TSEnumDeclaration(p) {
           const enumName = p.node.id.name;
-          const enumValues = p.node.members.map(m => (m.id.type === 'Identifier' ? m.id.name : (m.id as any).value));
+          const enumValues = p.node.members.map(m =>
+            m.id.type === 'Identifier' ? m.id.name : (m.id as any).value
+          );
           symbolTable.enums[enumName] = enumValues;
         },
+
         TSInterfaceDeclaration(p) {
           symbolTable.types[p.node.id.name] = `Defined in ${file}`;
         },
+
         TSTypeAliasDeclaration(p) {
           symbolTable.types[p.node.id.name] = `Defined in ${file}`;
         },
+
         VariableDeclarator(p) {
-            // 环境变量与常量
-            if (p.node.id.type === 'Identifier') {
-                const name = p.node.id.name;
-                if (/BASE_URL|DOMAIN|ENDPOINT|API_ROOT/i.test(name) && p.node.init?.type === 'StringLiteral') {
-                    symbolTable.constants[name] = p.node.init.value;
-                    if (!symbolTable.baseUrl && p.node.init.value.startsWith('http')) {
-                        symbolTable.baseUrl = p.node.init.value;
-                    }
-                }
-            }
-        },
-
-        // --- 2. API 提取 (Extraction) ---
-        CallExpression(p) {
-          const callee = p.node.callee;
-          let isApiCall = false;
-          let clientName = '';
-
-          if (callee.type === 'MemberExpression' && callee.object.type === 'Identifier' && localClients.has(callee.object.name)) {
-            isApiCall = true;
-            clientName = callee.object.name;
-          } else if (callee.type === 'Identifier' && localClients.has(callee.name)) {
-            isApiCall = true;
-            clientName = callee.name;
-          }
-
-          if (isApiCall) {
-            let method = 'GET';
-            let url = '';
-
-            if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier') {
-                const propertyName = callee.property.name;
-                const lowerName = propertyName.toLowerCase();
-                if (lowerName.includes('post')) method = 'POST';
-                else if (lowerName.includes('put')) method = 'PUT';
-                else if (lowerName.includes('delete')) method = 'DELETE';
-                else if (lowerName.includes('patch')) method = 'PATCH';
-                else if (lowerName.includes('get')) method = 'GET';
-                else method = propertyName.toUpperCase();
-            }
-
-            const args = p.node.arguments;
-            const paramsRaw = args.map((arg: any) => codeToParse.slice(arg.start, arg.end));
-
-            if (args.length > 0) {
-              const firstArg = args[0];
-              if (firstArg.type === 'StringLiteral') url = firstArg.value;
-              else if (firstArg.type === 'TemplateLiteral') {
-                url = firstArg.quasis.map((quasi, i) => {
-                  const value = quasi.value.raw;
-                  const expr = firstArg.expressions[i];
-                  return expr ? value + `{${codeToParse.slice(expr.start!, expr.end!)}}` : value;
-                }).join('');
-              } else if (firstArg.type === 'ObjectExpression') {
-                firstArg.properties.forEach(prop => {
-                  if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier') {
-                    if (prop.key.name === 'url' && prop.value.type === 'StringLiteral') url = prop.value.value;
-                    if (prop.key.name === 'method' && prop.value.type === 'StringLiteral') method = prop.value.value.toUpperCase();
-                  }
-                });
+          if (p.node.id.type === 'Identifier') {
+            const name = p.node.id.name;
+            // 环境变量 / BASE_URL 类常量
+            if (/BASE_URL|DOMAIN|ENDPOINT|API_ROOT/i.test(name) && p.node.init?.type === 'StringLiteral') {
+              symbolTable.constants[name] = p.node.init.value;
+              if (!symbolTable.baseUrl && p.node.init.value.startsWith('http')) {
+                symbolTable.baseUrl = p.node.init.value;
               }
             }
 
-            const typeAnnotations: string[] = [];
-            if ((p.node as any).typeParameters?.params) {
-              (p.node as any).typeParameters.params.forEach((t: any) => {
-                if (t.typeName?.name) typeAnnotations.push(t.typeName.name);
-              });
+            // axios.create() / createApi() / createClient() → 注册为客户端
+            if (p.node.init?.type === 'CallExpression') {
+              const callee = p.node.init.callee;
+              if (
+                (callee.type === 'MemberExpression' &&
+                  callee.object.type === 'Identifier' &&
+                  callee.object.name === 'axios' &&
+                  callee.property.type === 'Identifier' &&
+                  callee.property.name === 'create') ||
+                (callee.type === 'Identifier' &&
+                  /createClient|createApi|createService/i.test(callee.name))
+              ) {
+                globalClients.add(name);
+              }
             }
-
-            const lines = codeToParse.split('\n');
-            const startLine = Math.max(0, p.node.loc!.start.line - 5);
-            const endLine = Math.min(lines.length, p.node.loc!.end.line + 5);
-            const snippet = lines.slice(startLine, endLine).join('\n');
-
-            apiMap.endpoints.push({
-              file,
-              line: p.node.loc!.start.line,
-              expression: codeToParse.slice(p.node.start!, p.node.end!),
-              method,
-              url,
-              snippet,
-              typeAnnotations,
-              paramsRaw,
-              imports: {}
-            });
           }
-        }
+        },
       });
 
-      // 额外捕捉环境变量 (Regex 作为补充)
-      const envMatches = code.matchAll(/(?:VITE_|PROCESS\.ENV\.)(\w*(?:URL|DOMAIN|ENDPOINT|API)\w*)\s*[=:]\s*['"`]?([^'"\s]+)['"`]?/gi);
-      for (const match of envMatches) {
-          symbolTable.constants[match[1]] = match[2];
-          if (!symbolTable.baseUrl && match[2].startsWith('http')) symbolTable.baseUrl = match[2];
-      }
+      fileImports.set(file, imports);
 
-    } catch (err) {
-      console.warn(`    Failed to parse ${file}:`, err);
+      // Regex 补充收集环境变量
+      const envMatches = code.matchAll(
+        /(?:VITE_|PROCESS\.ENV\.)(\w*(?:URL|DOMAIN|ENDPOINT|API)\w*)\s*[=:]\s*['"`]?([^'"\s]+)['"`]?/gi
+      );
+      for (const match of envMatches) {
+        symbolTable.constants[match[1]] = match[2];
+        if (!symbolTable.baseUrl && match[2].startsWith('http')) symbolTable.baseUrl = match[2];
+      }
+    } catch {
+      // 解析失败的文件在 Pass 2 中记录
     }
   }
 
-  return { apiMap, symbolTable };
+  console.log(`  Global clients: ${Array.from(globalClients).join(', ')}`);
+
+  // ============================================================
+  // PASS 2: 宽匹配 — 应用 5 条规则
+  // ============================================================
+  const resolved: ResolvedEntry[] = [];
+  const unresolved: UnresolvedEntry[] = [];
+  let filesFailed = 0;
+
+  console.log(`  Pass 2: Wide matching (5 rules)...`);
+
+  for (const file of files) {
+    const code = fileCache.get(file);
+    if (!code) continue;
+
+    try {
+      let codeToParse = code;
+      if (file.endsWith('.vue') || file.endsWith('.svelte')) {
+        const scriptMatches = Array.from(code.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g));
+        codeToParse = scriptMatches.map(m => m[1]).join('\n');
+      }
+      if (!codeToParse.trim()) continue;
+
+      const ast = parse(codeToParse, {
+        sourceType: 'module',
+        plugins: ['typescript', 'jsx'],
+        errorRecovery: true,
+      });
+
+      const imports = fileImports.get(file) || {};
+      const lines = codeToParse.split('\n');
+      const codeSlice = (start: number, end: number) => codeToParse.slice(start, end);
+
+      traverse(ast, {
+        CallExpression(p) {
+          const callee = p.node.callee;
+          const line = p.node.loc!.start.line;
+
+          // ---- 规则 1: HTTP 方法名宽匹配 ----
+          if (
+            callee.type === 'MemberExpression' &&
+            callee.property.type === 'Identifier' &&
+            HTTP_METHODS.includes(callee.property.name)
+          ) {
+            const objName =
+              callee.object.type === 'Identifier'
+                ? callee.object.name
+                : callee.object.type === 'MemberExpression' && callee.object.property.type === 'Identifier'
+                  ? callee.object.property.name
+                  : '';
+
+            // 排除已知非 HTTP 对象
+            if (!NON_HTTP_OBJECTS.has(objName)) {
+              const method = callee.property.name.toUpperCase();
+              const args = p.node.arguments;
+              const paramsRaw = args.map((a: any) => codeSlice(a.start!, a.end!));
+
+              const { url, isResolved, unresolvedReason } = extractUrl(
+                args[0], codeSlice, method, imports
+              );
+
+              if (url || !isResolved) {
+                const entry = buildEntry(
+                  isResolved, url, method, file, line,
+                  codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
+                  paramsRaw, p.node, unresolvedReason, ['HTTP method call on object: ' + (objName || 'unknown')]
+                );
+                if (isResolved) resolved.push(entry as ResolvedEntry);
+                else unresolved.push(entry as UnresolvedEntry);
+              }
+            }
+          }
+
+          // ---- 规则 2: 全局客户端表匹配 ----
+          if (
+            (callee.type === 'MemberExpression' &&
+              callee.object.type === 'Identifier' &&
+              globalClients.has(callee.object.name)) ||
+            (callee.type === 'Identifier' && globalClients.has(callee.name))
+          ) {
+            let method = 'GET';
+            let methodDetermined = false;
+
+            if (callee.type === 'MemberExpression' && callee.property.type === 'Identifier') {
+              const propName = callee.property.name.toLowerCase();
+              for (const m of HTTP_METHODS) {
+                if (propName.includes(m)) { method = m.toUpperCase(); methodDetermined = true; break; }
+              }
+              if (!methodDetermined) method = callee.property.name.toUpperCase();
+            }
+
+            const args = p.node.arguments;
+            const paramsRaw = args.map((a: any) => codeSlice(a.start!, a.end!));
+
+            let url = '';
+            let isResolved = false;
+            let unresolvedReason: UnresolvedReason = 'variable_url';
+
+            if (args.length > 0) {
+              const firstArg = args[0];
+              if (firstArg.type === 'StringLiteral') {
+                url = firstArg.value;
+                isResolved = true;
+              } else if (firstArg.type === 'TemplateLiteral') {
+                const parts = extractTemplateLiteral(firstArg, codeSlice);
+                url = parts.url;
+                isResolved = parts.isResolved;
+                if (!isResolved) unresolvedReason = 'template_dynamic';
+              } else if (firstArg.type === 'ObjectExpression') {
+                const extracted = extractObjectConfig(firstArg, codeSlice);
+                url = extracted.url;
+                if (extracted.method) method = extracted.method;
+                isResolved = extracted.urlIsLiteral;
+                if (!isResolved) unresolvedReason = 'config_object';
+              } else {
+                // 第一个参数不是字面量 → 标记为 unresolved
+                url = `[UNRESOLVED: ${codeSlice(firstArg.start!, firstArg.end!)}]`;
+                isResolved = false;
+                unresolvedReason = 'variable_url';
+              }
+            }
+
+            if (url || !isResolved) {
+              const entry = buildEntry(
+                isResolved, url, method, file, line,
+                codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
+                paramsRaw, p.node, unresolvedReason,
+                [callee.type === 'Identifier' ? `Direct call: ${callee.name}` : `Client: ${callee.object.type === 'Identifier' ? callee.object.name : 'unknown'}`]
+              );
+              if (isResolved) resolved.push(entry as ResolvedEntry);
+              else unresolved.push(entry as UnresolvedEntry);
+            }
+          }
+
+          // ---- 规则 4: 对象配置模式 ({ url: '...', method: '...' }) ----
+          if (callee.type === 'Identifier') {
+            const calleeName = callee.name;
+            const args = p.node.arguments;
+            if (args.length > 0 && args[0].type === 'ObjectExpression') {
+              let hasApiProps = false;
+              args[0].properties.forEach((prop: any) => {
+                if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier' &&
+                  (prop.key.name === 'url' || prop.key.name === 'method' || prop.key.name === 'baseURL')) {
+                  hasApiProps = true;
+                }
+              });
+              if (hasApiProps) {
+                const extracted = extractObjectConfig(args[0], codeSlice);
+                const method = extracted.method || 'GET';
+                const isResolved = extracted.urlIsLiteral;
+                const paramsRaw: string[] = [];
+
+                const entry = buildEntry(
+                  isResolved, extracted.url, method, file, line,
+                  codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
+                  paramsRaw, p.node, isResolved ? undefined : 'config_object',
+                  [`Config object call: ${calleeName}({ url, method })`]
+                );
+                if (isResolved) resolved.push(entry as ResolvedEntry);
+                else unresolved.push(entry as UnresolvedEntry);
+              }
+            }
+          }
+
+          // ---- 规则 5: fetch / request / api 直接调用 ----
+          if (callee.type === 'Identifier') {
+            const calleeName = callee.name;
+            if (/^(fetch|request|api|http|ajax)$/i.test(calleeName)) {
+              const args = p.node.arguments;
+              const paramsRaw = args.map((a: any) => codeSlice(a.start!, a.end!));
+              let method = 'GET';
+              let url = '';
+              let isResolved = false;
+              let unresolvedReason: UnresolvedReason = 'variable_url';
+
+              if (args.length > 0) {
+                if (args[0].type === 'StringLiteral') {
+                  url = args[0].value;
+                  isResolved = true;
+                } else if (args[0].type === 'TemplateLiteral') {
+                  const parts = extractTemplateLiteral(args[0], codeSlice);
+                  url = parts.url;
+                  isResolved = parts.isResolved;
+                  if (!isResolved) unresolvedReason = 'template_dynamic';
+                } else if (args[0].type === 'ObjectExpression') {
+                  const extracted = extractObjectConfig(args[0], codeSlice);
+                  url = extracted.url;
+                  if (extracted.method) method = extracted.method;
+                  isResolved = extracted.urlIsLiteral;
+                  if (!isResolved) unresolvedReason = 'config_object';
+                }
+              }
+
+              if (url || !isResolved) {
+                const entry = buildEntry(
+                  isResolved, url, method, file, line,
+                  codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
+                  paramsRaw, p.node, unresolvedReason,
+                  [`Direct HTTP call: ${calleeName}()`]
+                );
+                if (isResolved) resolved.push(entry as ResolvedEntry);
+                else unresolved.push(entry as UnresolvedEntry);
+              }
+            }
+          }
+        },
+
+        // ---- 规则 3: 字符串启发式 ----
+        VariableDeclarator(p) {
+          if (p.node.init && (p.node.init.type === 'StringLiteral' || p.node.init.type === 'TemplateLiteral')) {
+            let value = '';
+            let isResolved = false;
+            if (p.node.init.type === 'StringLiteral') {
+              value = p.node.init.value;
+              isResolved = true;
+            } else {
+              const parts = extractTemplateLiteral(p.node.init, codeSlice);
+              value = parts.url;
+              isResolved = parts.isResolved;
+            }
+
+            for (const pattern of URL_PATH_PATTERNS) {
+              if (pattern.test(value)) {
+                const startLine = Math.max(0, p.node.loc!.start.line - 4);
+                const endLine = Math.min(lines.length, p.node.loc!.end.line + 4);
+                const snippet = lines.slice(startLine, endLine).join('\n');
+
+                if (isResolved) {
+                  resolved.push({
+                    url: value,
+                    method: 'UNKNOWN',
+                    sourceFile: file,
+                    line: p.node.loc!.start.line,
+                    expression: codeToParse.slice(p.node.start!, p.node.end!),
+                    typeAnnotations: [],
+                    paramsRaw: [],
+                    snippet,
+                    imports,
+                  });
+                } else {
+                  unresolved.push({
+                    reason: 'potential_route',
+                    expression: codeToParse.slice(p.node.start!, p.node.end!),
+                    sourceFile: file,
+                    line: p.node.loc!.start.line,
+                    imports,
+                    snippet,
+                    method: 'UNKNOWN',
+                    hints: ['潜在 API 路径定义（字符串启发式匹配）', `值: ${value}`],
+                  });
+                }
+                break;
+              }
+            }
+          }
+        },
+      });
+
+    } catch {
+      filesFailed++;
+    }
+  }
+
+  console.log(`  Resolved: ${resolved.length}, Unresolved: ${unresolved.length}, Failed: ${filesFailed}`);
+
+  return {
+    resolved,
+    unresolved,
+    symbolTable,
+    globalClients: Array.from(globalClients),
+    stats: {
+      filesScanned: files.length,
+      filesFailed,
+      resolvedCount: resolved.length,
+      unresolvedCount: unresolved.length,
+    },
+  };
+}
+
+// ============================================================
+// 辅助函数
+// ============================================================
+
+function extractUrl(
+  arg: any,
+  codeSlice: (s: number, e: number) => string,
+  method: string,
+  imports: Record<string, string>
+): { url: string; isResolved: boolean; unresolvedReason?: UnresolvedReason } {
+  if (!arg) return { url: '', isResolved: false, unresolvedReason: 'variable_url' };
+
+  if (arg.type === 'StringLiteral') {
+    return { url: arg.value, isResolved: true };
+  }
+
+  if (arg.type === 'TemplateLiteral') {
+    const parts = extractTemplateLiteral(arg, codeSlice);
+    return {
+      url: parts.url,
+      isResolved: parts.isResolved,
+      unresolvedReason: parts.isResolved ? undefined : 'template_dynamic',
+    };
+  }
+
+  if (arg.type === 'ObjectExpression') {
+    const extracted = extractObjectConfig(arg, codeSlice);
+    return {
+      url: extracted.url,
+      isResolved: extracted.urlIsLiteral,
+      unresolvedReason: extracted.urlIsLiteral ? undefined : 'config_object',
+    };
+  }
+
+  // 无法静态解析 → 标记为变量 URL
+  return {
+    url: codeSlice(arg.start!, arg.end!),
+    isResolved: false,
+    unresolvedReason: 'variable_url',
+  };
+}
+
+function extractTemplateLiteral(
+  node: any,
+  codeSlice: (s: number, e: number) => string
+): { url: string; isResolved: boolean } {
+  let url = '';
+  let isResolved = true;
+  for (let i = 0; i < node.quasis.length; i++) {
+    const quasi = node.quasis[i];
+    url += quasi.value.raw;
+    const expr = node.expressions[i];
+    if (expr) {
+      const exprCode = codeSlice(expr.start!, expr.end!);
+      // 简单常量传播（同文件内）
+      if (expr.type === 'Identifier') {
+        url += `{${exprCode}}`;
+        isResolved = false; // 跨文件变量无法确定
+      } else if (expr.type === 'MemberExpression') {
+        url += `{${exprCode}}`;
+        isResolved = false;
+      } else {
+        url += `{${exprCode}}`;
+      }
+    }
+  }
+  return { url, isResolved };
+}
+
+function extractObjectConfig(
+  node: any,
+  codeSlice: (s: number, e: number) => string
+): { url: string; method: string; urlIsLiteral: boolean } {
+  let url = '';
+  let method = '';
+  let urlIsLiteral = false;
+
+  if (node.properties) {
+    for (const prop of node.properties) {
+      if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier') {
+        if (prop.key.name === 'url') {
+          if (prop.value.type === 'StringLiteral') {
+            url = prop.value.value;
+            urlIsLiteral = true;
+          } else if (prop.value.type === 'TemplateLiteral') {
+            const parts = extractTemplateLiteral(prop.value, codeSlice);
+            url = parts.url;
+            urlIsLiteral = parts.isResolved;
+          } else {
+            url = `[UNRESOLVED: ${codeSlice(prop.value.start!, prop.value.end!)}]`;
+            urlIsLiteral = false;
+          }
+        }
+        if (prop.key.name === 'method' && prop.value.type === 'StringLiteral') {
+          method = prop.value.value.toUpperCase();
+        }
+      }
+    }
+  }
+
+  return { url, method, urlIsLiteral };
+}
+
+function buildEntry(
+  isResolved: boolean,
+  url: string,
+  method: string,
+  file: string,
+  line: number,
+  expression: string,
+  imports: Record<string, string>,
+  codeToParse: string,
+  paramsRaw: string[],
+  node: any,
+  unresolvedReason?: UnresolvedReason,
+  hints?: string[]
+): ResolvedEntry | UnresolvedEntry {
+  const lines = codeToParse.split('\n');
+  const startLine = Math.max(0, line - 8);
+  const endLine = Math.min(lines.length, line + 8);
+  const snippet = lines.slice(startLine, endLine).join('\n');
+
+  const typeAnnotations: string[] = [];
+  if (node.typeParameters?.params) {
+    node.typeParameters.params.forEach((t: any) => {
+      if (t.typeName?.name) typeAnnotations.push(t.typeName.name);
+    });
+  }
+
+  if (isResolved) {
+    return {
+      url,
+      method,
+      sourceFile: file,
+      line,
+      expression,
+      typeAnnotations,
+      paramsRaw,
+      snippet,
+      imports,
+    };
+  }
+
+  return {
+    reason: unresolvedReason!,
+    expression,
+    sourceFile: file,
+    line,
+    imports,
+    snippet,
+    method,
+    hints: hints || [],
+  };
 }

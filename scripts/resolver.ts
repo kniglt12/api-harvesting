@@ -6,11 +6,6 @@ import _traverse from '@babel/traverse';
 
 const traverse = (typeof _traverse === 'function' ? _traverse : (_traverse as any).default) as typeof _traverse;
 
-/**
- * 通用语义解析器 (Semantic Resolver)
- * 职责：执行 Map-Reduce 中的 Reduce 阶段，将所有 AI 分片语义合并至主干。
- */
-
 interface CacheEntry {
   code: string;
   ast: any;
@@ -35,13 +30,13 @@ function getAliasMap(projectRoot: string): Record<string, string> {
           const aliasKey = key.replace('/*', '');
           let aliasValue = value[0].replace('/*', '');
           if (tsConfig.compilerOptions.baseUrl) {
-             aliasValue = path.join(tsConfig.compilerOptions.baseUrl, aliasValue);
+            aliasValue = path.join(tsConfig.compilerOptions.baseUrl, aliasValue);
           }
           cachedAliasMap[aliasKey] = aliasValue;
         }
       }
-    } catch (err) {
-      console.warn('Failed to parse tsconfig.json paths');
+    } catch {
+      // tsconfig 解析失败，使用默认 alias
     }
   }
   return cachedAliasMap;
@@ -77,7 +72,7 @@ export async function resolveSymbol(
     }
 
     let definition = '';
-    const importToResolve: { symbolName: string, sourcePath: string, absolutePath: string }[] = [];
+    const importToResolve: { symbolName: string; sourcePath: string; absolutePath: string }[] = [];
 
     traverse(ast, {
       TSInterfaceDeclaration(p) {
@@ -103,10 +98,10 @@ export async function resolveSymbol(
           importToResolve.push({
             symbolName,
             sourcePath: p.node.source.value,
-            absolutePath
+            absolutePath,
           });
         }
-      }
+      },
     });
 
     if (definition) return definition;
@@ -125,124 +120,90 @@ export async function resolveSymbol(
         resolvedSource = path.resolve(path.dirname(item.absolutePath), item.sourcePath);
       }
       if (resolvedSource) {
-          const possiblePaths = [resolvedSource, `${resolvedSource}.ts`, `${resolvedSource}.js`, path.join(resolvedSource, 'index.ts'), path.join(resolvedSource, 'index.js')];
-          for (const tryPath of possiblePaths) {
-              if (existsSync(tryPath) && !lstatSync(tryPath).isDirectory()) {
-                  const result = await resolveSymbol(symbolName, tryPath, projectRoot, currentAliasMap, visited);
-                  if (result) return result;
-              }
+        const possiblePaths = [resolvedSource, `${resolvedSource}.ts`, `${resolvedSource}.js`, path.join(resolvedSource, 'index.ts'), path.join(resolvedSource, 'index.js')];
+        for (const tryPath of possiblePaths) {
+          if (existsSync(tryPath) && !lstatSync(tryPath).isDirectory()) {
+            const result = await resolveSymbol(symbolName, tryPath, projectRoot, currentAliasMap, visited);
+            if (result) return result;
           }
+        }
       }
     }
     return definition;
-  } catch (err) {
+  } catch {
     return '';
   }
 }
 
+/**
+ * Reduce 阶段：合并 AI 语义分析结果到主干 command-map
+ */
 export function runResolver(projectPath: string = 'temp_repo') {
   const mapPath = path.join(projectPath, 'audit-results', 'command-map.json');
   const semanticsDir = path.join(projectPath, 'audit-results', 'resolved_semantics');
 
   if (!existsSync(mapPath) || !existsSync(semanticsDir)) {
-    console.error('Missing required audit-results directory or command-map.json.');
+    console.error('Missing audit-results/command-map.json or resolved_semantics/');
     process.exit(1);
   }
 
-  const commandMap = JSON.parse(readFileSync(mapPath, 'utf8'));
+  const apiMap = JSON.parse(readFileSync(mapPath, 'utf8'));
   const files = readdirSync(semanticsDir).filter((f: string) => f.endsWith('.json'));
 
-  let updatedMap: any = {};
-  const globalEnums: any = {};
+  let updatedResolved: any[] = [...(apiMap.resolved || [])];
+  let updatedUnresolved: any[] = [...(apiMap.unresolved || [])];
 
   const allSemantics: any[] = files.map((file: string) => {
-    const content = JSON.parse(readFileSync(path.join(semanticsDir, file), 'utf8'));
-    if (content.enums) Object.assign(globalEnums, content.enums);
-    return content;
+    return JSON.parse(readFileSync(path.join(semanticsDir, file), 'utf8'));
   });
 
-  for (const [key, spec] of Object.entries(commandMap) as [string, any][]) {
-    const sourceFile = spec.sourceFile || '';
-    let isNoise = false;
-    allSemantics.forEach(s => {
-      if (s.denoise_rules) {
-        s.denoise_rules.forEach((rule: any) => {
-          if (rule.action === 'remove' && sourceFile.replace(/\\/g, '/').includes(rule.pattern)) isNoise = true;
-        });
-      }
-    });
-    if (isNoise) continue;
-
-    let semanticRef: any = null;
-    allSemantics.forEach(s => {
-      if (s.dynamic_resolutions && s.dynamic_resolutions[key]) semanticRef = s.dynamic_resolutions[key];
-    });
-
-    const newSpec = { ...spec };
-    
-    // SCHEMA ENFORCEMENT: Separate body params into payload
-    if (newSpec.params) {
-        const bodyParam = newSpec.params.find((p: any) => p.location === 'body');
-        if (bodyParam) {
-            newSpec.payload = { [bodyParam.name]: { type: bodyParam.type, description: bodyParam.description } };
-            newSpec.params = newSpec.params.filter((p: any) => p.location !== 'body');
-        }
-    }
-
-    if (semanticRef) {
-      if (semanticRef.alias_to) {
-        const target = commandMap[semanticRef.alias_to];
-        if (target) {
-          updatedMap[key] = { ...newSpec, ...target, description: `[Alias -> ${semanticRef.alias_to}] ${target.description || ''}` };
-          continue;
+  // 应用去噪规则
+  for (const sem of allSemantics) {
+    if (sem.denoise_rules) {
+      for (const rule of sem.denoise_rules) {
+        if (rule.action === 'remove') {
+          updatedResolved = updatedResolved.filter(
+            (cmd: any) => !(cmd.sourceFile || '').replace(/\\/g, '/').includes(rule.pattern)
+          );
         }
       }
-
-      if (semanticRef.resolved_urls) {
-        semanticRef.resolved_urls.forEach((ru: any, idx: number) => {
-          const subKey = ru.cmd_name || (semanticRef.resolved_urls.length > 1 ? `${key}_v${idx + 1}` : key);
-          const subSpec = JSON.parse(JSON.stringify(newSpec));
-          subSpec.url = ru.url;
-          if (ru.method) subSpec.method = ru.method;
-          if (ru.payload) subSpec.payload = ru.payload;
-          if (ru.description) subSpec.description = ru.description;
-          else if (ru.condition) subSpec.description = `[Branch: ${ru.condition}] ${subSpec.description}`;
-          
-          subSpec.description = subSpec.description.replace(/Submits data to \[DYNAMIC.*?\]\.\s*/gi, 'Submits data. ');
-          subSpec.description = subSpec.description.replace(/Retrieves data from \[DYNAMIC.*?\]\.\s*/gi, 'Retrieves data. ');
-          subSpec.description = subSpec.description.replace(/\[DYNAMIC_.*?\]/g, ru.url);
-          updatedMap[subKey] = subSpec;
-        });
-        continue;
-      } else if (semanticRef.url) {
-        newSpec.url = semanticRef.url;
-      }
     }
-
-    allSemantics.forEach(s => {
-      if (s.api_enrichments && s.api_enrichments[key]) {
-         const enrich = s.api_enrichments[key];
-         if (enrich.description) newSpec.description = enrich.description;
-         if (enrich.payload_fields && newSpec.params) {
-            newSpec.params.forEach((p: any) => { if (enrich.payload_fields[p.name]) p.description = enrich.payload_fields[p.name]; });
-         }
-         if (enrich.payload_fields && newSpec.payload) {
-            Object.keys(enrich.payload_fields).forEach(f => {
-              if (newSpec.payload[f]) {
-                if (typeof newSpec.payload[f] === 'string') newSpec.payload[f] = { type: newSpec.payload[f], description: enrich.payload_fields[f] };
-                else newSpec.payload[f].description = enrich.payload_fields[f];
-              }
-            });
-         }
-      }
-    });
-
-    newSpec.description = newSpec.description.replace(/\[DYNAMIC_.*?\]/g, newSpec.url);
-    updatedMap[key] = newSpec;
   }
 
-  writeFileSync(mapPath, JSON.stringify(updatedMap, null, 2));
-  console.log(`Resolver complete: Merged ${files.length} chunks into ${Object.keys(updatedMap).length} endpoints.`);
+  // 应用 AI 解析结果：将 unresolved 转为 resolved
+  for (const sem of allSemantics) {
+    if (sem.resolutions) {
+      for (const [key, resolution] of Object.entries(sem.resolutions) as [string, any][]) {
+        const idx = updatedUnresolved.findIndex(
+          (cmd: any) => cmd.sourceFile === resolution.sourceFile && cmd.lineNumber === resolution.lineNumber
+        );
+        if (idx !== -1) {
+          const resolved = { ...updatedUnresolved[idx], ...resolution, resolved: true };
+          updatedResolved.push(resolved);
+          updatedUnresolved.splice(idx, 1);
+        }
+      }
+    }
+
+    // 应用语义增强
+    if (sem.enrichments) {
+      for (const [key, enrichment] of Object.entries(sem.enrichments) as [string, any][]) {
+        const target = updatedResolved.find((cmd: any) => cmd.url === key || cmd.url?.includes(key));
+        if (target && enrichment.description) {
+          target.description = enrichment.description;
+        }
+      }
+    }
+  }
+
+  const result = {
+    globalConfig: apiMap.globalConfig,
+    resolved: updatedResolved,
+    unresolved: updatedUnresolved,
+  };
+
+  writeFileSync(mapPath, JSON.stringify(result, null, 2));
+  console.log(`Resolver complete: ${updatedResolved.length} resolved, ${updatedUnresolved.length} still unresolved.`);
 }
 
 if (process.argv[1].includes('resolver.ts')) {

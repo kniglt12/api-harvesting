@@ -1,35 +1,40 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-const projectPath = process.argv[2] || 'temp_repo';
+const projectPath = process.argv[2] || process.cwd();
 const mapPath = path.join(projectPath, 'audit-results', 'command-map.json');
 const outputPath = path.join(projectPath, 'audit-results', 'FINAL_AI_ANALYZED_MANUAL.md');
 
 if (!fs.existsSync(mapPath)) {
-  console.error('command-map.json not found.');
+  console.error('command-map.json not found. Run workflow first.');
   process.exit(1);
 }
 
-const map = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
+const apiMap = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
 
 let md = '# API Manual\n\n';
-md += '本手册由 `api-harvesting` 工具通过静态代码分析、AST 提取及 AI 语义综合自动生成。\n\n';
+md += '本手册由 `api-harvesting` 工具通过两层架构（宽匹配扫描 + AI 精读）自动生成。\n\n';
+
+md += '## 统计\n';
+md += `- 已解析接口: ${(apiMap.resolved || []).length}\n`;
+md += `- 待 AI 解析: ${(apiMap.unresolved || []).length}\n\n`;
 
 md += '## 调用方式 (CLI)\n';
 md += '```bash\nnpx tsx scripts/cli.ts <cmd_name> [key=value] [key:=json]\n```\n\n';
 
-md += '## 核心接口列表\n\n';
+md += '## 已解析接口\n\n';
 
-for (const [key, spec] of Object.entries(map) as [string, any][]) {
-  md += `### ${key}\n`;
+for (const spec of (apiMap.resolved || [])) {
+  const key = spec.description?.slice(0, 60) || `${spec.method} ${spec.url}`;
+  md += `### ${spec.method} ${spec.url}\n`;
   md += `- **描述**: ${spec.description || '无'}\n`;
-  md += `- **URL**: \`${spec.method} ${spec.url}\`\n`;
-  
+  md += `- **来源**: \`${spec.sourceFile}\` (Line ${spec.lineNumber})\n`;
+
   if (spec.params && spec.params.length > 0) {
     md += `- **参数 (Path/Query)**:\n`;
-    spec.params.forEach((p: any) => {
-      md += `  - \`${p.name}\` (${p.type}): ${p.description}\n`;
-    });
+    for (const p of spec.params) {
+      md += `  - \`${p.name}\` (${p.type}, ${p.location}): ${p.description}\n`;
+    }
   }
 
   if (spec.payload) {
@@ -38,8 +43,18 @@ for (const [key, spec] of Object.entries(map) as [string, any][]) {
     md += JSON.stringify(spec.payload, null, 2) + '\n';
     md += '  ```\n';
   }
+  md += '\n';
+}
 
-  md += `- **源码溯源**: \`${spec.sourceFile}\` (Line ${spec.lineNumber})\n\n`;
+if ((apiMap.unresolved || []).length > 0) {
+  md += '## 待 AI 解析的接口\n\n';
+  md += '以下接口由宽匹配规则捕获，但 URL 未能静态确定，需 AI 精读源码后补全。\n\n';
+
+  for (const spec of apiMap.unresolved) {
+    md += `### \`${spec.method || '?'} ${spec.url}\`\n`;
+    md += `- **原因**: ${spec.description}\n`;
+    md += `- **来源**: \`${spec.sourceFile}\` (Line ${spec.lineNumber})\n\n`;
+  }
 }
 
 fs.writeFileSync(outputPath, md);
