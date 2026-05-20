@@ -33,15 +33,33 @@ for (const spec of (apiMap.resolved || [])) {
   if (spec.params && spec.params.length > 0) {
     md += `- **参数 (Path/Query)**:\n`;
     for (const p of spec.params) {
-      md += `  - \`${p.name}\` (${p.type}, ${p.location}): ${p.description}\n`;
+      let typeDesc = p.type;
+      if (p.values && p.values.length > 0) {
+        typeDesc += ` — 可选值: \`${p.values.join('` | `')}\``;
+      }
+      md += `  - \`${p.name}\` (${typeDesc}, ${p.location}): ${p.description}\n`;
     }
   }
 
-  if (spec.payload) {
+  // Payload 显示
+  const payloadFields: Record<string, any> = spec.payload || {};
+  const hasRealFields = Object.entries(payloadFields).some(([k]) => !k.startsWith('_'));
+  if (hasRealFields) {
     md += `- **请求体 (Payload)**:\n`;
-    md += '  ```json\n';
-    md += JSON.stringify(spec.payload, null, 2) + '\n';
-    md += '  ```\n';
+    for (const [key, field] of Object.entries(payloadFields) as [string, any][]) {
+      if (key.startsWith('_')) continue;
+      let typeDesc = field.type || 'any';
+      if (field.values && field.values.length > 0) {
+        typeDesc += ` — 可选值: \`${field.values.join('` | `')}\``;
+      }
+      const required = field.required !== false ? '必填' : '可选';
+      md += `  - \`${key}\` (${typeDesc}, ${required}): ${field.description || ''}\n`;
+    }
+  } else if (payloadFields._type) {
+    // 仅有类型名，无法展开字段结构
+    md += `- **请求体 (Payload)**: ${payloadFields._type}\n`;
+  } else if (['POST', 'PUT', 'PATCH'].includes(spec.method)) {
+    md += `- **请求体 (Payload)**: 无请求体（操作仅依赖 URL 路径参数）\n`;
   }
   md += '\n';
 }

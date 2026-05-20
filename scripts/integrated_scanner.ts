@@ -222,11 +222,15 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                 args[0], codeSlice, method, imports
               );
 
+              const { payloadType, payloadInline } = extractPayloadFromSecondArg(args, p, codeSlice);
+              const paramTypes = extractAllParamTypes(p, codeSlice, codeToParse);
+
               if (url || !isResolved) {
                 const entry = buildEntry(
                   isResolved, url, method, file, line,
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
-                  paramsRaw, p.node, unresolvedReason, ['HTTP method call on object: ' + (objName || 'unknown')]
+                  paramsRaw, p.node, unresolvedReason, ['HTTP method call on object: ' + (objName || 'unknown')],
+                  payloadType, payloadInline, paramTypes
                 );
                 if (isResolved) tryAdd(entry as ResolvedEntry);
                 else tryAdd(entry as UnresolvedEntry);
@@ -261,6 +265,7 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
             let skip = false;
             let payloadType: string | undefined;
             let payloadInline: Record<string, any> | null = null;
+            let paramTypes: Record<string, string> | undefined;
 
             if (args.length > 0) {
               const firstArg = args[0];
@@ -281,18 +286,25 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                   if (extracted.method) method = extracted.method;
                   isResolved = extracted.urlIsLiteral;
                   if (!isResolved) unresolvedReason = 'config_object';
-                  // 提取 payload 类型：如果 data 是函数参数且带类型注解
-                  if (extracted.dataVarName) {
-                    payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
-                  }
-                  if (extracted.dataInline) payloadInline = extracted.dataInline;
+                  const pl = extractPayloadFromObjectConfig(extracted, p, codeSlice);
+                  payloadType = pl.payloadType;
+                  payloadInline = pl.payloadInline;
                 }
               } else {
                 url = `[UNRESOLVED: ${codeSlice(firstArg.start!, firstArg.end!)}]`;
                 isResolved = false;
                 unresolvedReason = 'variable_url';
               }
+
+              // SDK 风格 (method(path, data))
+              if (!payloadType && !payloadInline) {
+                const pl = extractPayloadFromSecondArg(args, p, codeSlice);
+                payloadType = pl.payloadType;
+                payloadInline = pl.payloadInline;
+              }
             }
+
+            paramTypes = extractAllParamTypes(p, codeSlice, codeToParse);
 
             if (!skip && (url || !isResolved)) {
               const entry = buildEntry(
@@ -300,7 +312,7 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                 codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                 paramsRaw, p.node, unresolvedReason,
                 [callee.type === 'Identifier' ? `Direct call: ${callee.name}` : `Client: ${callee.object.type === 'Identifier' ? callee.object.name : 'unknown'}`],
-                payloadType, payloadInline
+                payloadType, payloadInline, paramTypes
               );
               if (isResolved) tryAdd(entry);
               else tryAdd(entry);
@@ -325,17 +337,15 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                 const method = extracted.method || 'GET';
                 const isResolved = extracted.urlIsLiteral;
                 const paramsRaw: string[] = [];
-                let payloadType: string | undefined;
-                if (extracted.dataVarName) {
-                  payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
-                }
+                const pl = extractPayloadFromObjectConfig(extracted, p, codeSlice);
+                const paramTypes = extractAllParamTypes(p, codeSlice, codeToParse);
 
                 const entry = buildEntry(
                   isResolved, extracted.url, method, file, line,
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                   paramsRaw, p.node, isResolved ? undefined : 'config_object',
                   [`Config object call: ${calleeName}({ url, method })`],
-                  payloadType, extracted.dataInline
+                  pl.payloadType, pl.payloadInline, paramTypes
                 );
                 if (isResolved) tryAdd(entry);
                 else tryAdd(entry);
@@ -356,6 +366,7 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
               let skip = false;
               let payloadType: string | undefined;
               let payloadInline: Record<string, any> | null = null;
+              let paramTypes: Record<string, string> | undefined;
 
               if (args.length > 0) {
                 if (args[0].type === 'StringLiteral') {
@@ -375,13 +386,21 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                     if (extracted.method) method = extracted.method;
                     isResolved = extracted.urlIsLiteral;
                     if (!isResolved) unresolvedReason = 'config_object';
-                    if (extracted.dataVarName) {
-                      payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
-                    }
-                    if (extracted.dataInline) payloadInline = extracted.dataInline;
+                    const pl = extractPayloadFromObjectConfig(extracted, p, codeSlice);
+                    payloadType = pl.payloadType;
+                    payloadInline = pl.payloadInline;
                   }
                 }
+
+                // SDK 风格 (method(path, data))
+                if (!payloadType && !payloadInline) {
+                  const pl = extractPayloadFromSecondArg(args, p, codeSlice);
+                  payloadType = pl.payloadType;
+                  payloadInline = pl.payloadInline;
+                }
               }
+
+              paramTypes = extractAllParamTypes(p, codeSlice, codeToParse);
 
               if (!skip && (url || !isResolved)) {
                 const entry = buildEntry(
@@ -389,7 +408,7 @@ export async function performIntegratedScan(projectPath: string): Promise<ScanRe
                   codeSlice(p.node.start!, p.node.end!), imports, codeToParse,
                   paramsRaw, p.node, unresolvedReason,
                   [`Direct HTTP call: ${calleeName}()`],
-                  payloadType, payloadInline
+                  payloadType, payloadInline, paramTypes
                 );
                 if (isResolved) tryAdd(entry);
                 else tryAdd(entry);
@@ -626,6 +645,250 @@ function findParamType(
   return null;
 }
 
+/**
+ * 从 CallExpression 向上遍历 AST，找到包围函数，提取所有参数的 TS 类型标注
+ * 返回 { paramName: typeName, ... }
+ */
+function extractAllParamTypes(
+  callPath: any,
+  codeSlice: (s: number, e: number) => string,
+  fullCode?: string
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  let current = callPath.parentPath;
+  let depth = 0;
+  while (current && depth < 20) {
+    const node = current.node;
+    if (
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression' ||
+      node.type === 'ObjectMethod'
+    ) {
+      const params = node.params || [];
+      for (const param of params) {
+        if (param.type === 'Identifier' && param.typeAnnotation?.typeAnnotation) {
+          result[param.name] = codeSlice(param.typeAnnotation.start!, param.typeAnnotation.end!).replace(/^:\s*/, '');
+        }
+        // 解构参数: { iids, aid, type }: Params
+        if (param.type === 'ObjectPattern' && fullCode) {
+          const typeAnn = param.typeAnnotation?.typeAnnotation;
+          if (typeAnn?.type === 'TSTypeReference' && typeAnn.typeName?.name) {
+            const ifaceName = typeAnn.typeName.name;
+            // 在同文件中查找 interface/type 定义，提取字段类型
+            const fieldTypes = extractInterfaceFieldTypes(ifaceName, fullCode);
+            for (const prop of (param.properties || [])) {
+              if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier') {
+                const propName = prop.key.name;
+                result[propName] = fieldTypes[propName] || ifaceName;
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    if (node.type === 'Program' || node.type === 'ExportDefaultDeclaration') break;
+    current = current.parentPath;
+    depth++;
+  }
+  return result;
+}
+
+/**
+ * 在源码中查找 interface/type 定义，返回字段名→类型的映射
+ */
+function extractInterfaceFieldTypes(
+  ifaceName: string,
+  code: string
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  try {
+    const ast = parse(code, { sourceType: 'module', plugins: ['typescript', 'jsx'], errorRecovery: true });
+    traverse(ast, {
+      TSInterfaceDeclaration(p: any) {
+        if (p.node.id.name !== ifaceName) return;
+        for (const member of p.node.body.body || []) {
+          if (member.type === 'TSPropertySignature' && member.key.type === 'Identifier') {
+            const name = member.key.name;
+            const ta = member.typeAnnotation?.typeAnnotation;
+            if (ta) result[name] = code.slice(ta.start!, ta.end!);
+          }
+        }
+      },
+      TSTypeAliasDeclaration(p: any) {
+        if (p.node.id.name !== ifaceName) return;
+        const ann = p.node.typeAnnotation;
+        if (ann.type === 'TSTypeLiteral') {
+          for (const member of ann.members || []) {
+            if (member.type === 'TSPropertySignature' && member.key.type === 'Identifier') {
+              const name = member.key.name;
+              const ta = member.typeAnnotation?.typeAnnotation;
+              if (ta) result[name] = code.slice(ta.start!, ta.end!);
+            }
+          }
+        }
+      },
+    });
+  } catch {}
+  return result;
+}
+
+/**
+ * 当 findParamType 找不到对应函数参数时，追踪函数体内的局部变量声明
+ * 支持: const fd = new FormData() + fd.append('field', value) 模式
+ *        const x = paramRef (参数引用传递)
+ */
+function traceLocalVariable(
+  callPath: any,
+  varName: string,
+  codeSlice: (s: number, e: number) => string
+): { payloadType?: string; payloadInline?: Record<string, string> } {
+  let current = callPath.parentPath;
+  let depth = 0;
+  let funcBody: any = null;
+  let funcParams: any[] = [];
+
+  while (current && depth < 20) {
+    const node = current.node;
+    if (
+      node.type === 'FunctionDeclaration' ||
+      node.type === 'FunctionExpression' ||
+      node.type === 'ArrowFunctionExpression' ||
+      node.type === 'ObjectMethod'
+    ) {
+      funcParams = node.params || [];
+      funcBody = node.body;
+      break;
+    }
+    if (node.type === 'Program' || node.type === 'ExportDefaultDeclaration') break;
+    current = current.parentPath;
+    depth++;
+  }
+
+  if (!funcBody) return {};
+
+  const bodyStmts = funcBody.type === 'BlockStatement' ? funcBody.body : [];
+  if (!Array.isArray(bodyStmts)) return {};
+
+  let isFormData = false;
+  const formDataFields: Record<string, string> = {};
+
+  for (const stmt of bodyStmts) {
+    // const/let varName = new FormData() | varName = paramRef
+    if (stmt.type === 'VariableDeclaration') {
+      for (const decl of stmt.declarations || []) {
+        if (decl.type === 'VariableDeclarator' && decl.id.type === 'Identifier' && decl.id.name === varName) {
+          if (decl.init) {
+            if (decl.init.type === 'NewExpression' && decl.init.callee.type === 'Identifier' && decl.init.callee.name === 'FormData') {
+              isFormData = true;
+            } else if (decl.init.type === 'Identifier') {
+              for (const param of funcParams) {
+                if (param.type === 'Identifier' && param.name === decl.init.name) {
+                  if (param.typeAnnotation?.typeAnnotation) {
+                    return { payloadType: codeSlice(param.typeAnnotation.start!, param.typeAnnotation.end!).replace(/^:\s*/, '') };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // varName.append('fieldName', valueExpr)
+    if (stmt.type === 'ExpressionStatement' && stmt.expression.type === 'CallExpression') {
+      const call = stmt.expression;
+      if (call.callee.type === 'MemberExpression' &&
+          call.callee.object.type === 'Identifier' && call.callee.object.name === varName &&
+          call.callee.property.type === 'Identifier' && call.callee.property.name === 'append' &&
+          call.arguments.length >= 2 && call.arguments[0].type === 'StringLiteral') {
+        const fieldName = call.arguments[0].value;
+        const valueArg = call.arguments[1];
+        let valueType = 'any';
+        if (valueArg.type === 'Identifier') {
+          for (const param of funcParams) {
+            if (param.type === 'Identifier' && param.name === valueArg.name) {
+              valueType = param.typeAnnotation?.typeAnnotation
+                ? codeSlice(param.typeAnnotation.start!, param.typeAnnotation.end!).replace(/^:\s*/, '')
+                : valueArg.name;
+              break;
+            }
+          }
+          if (valueType === 'any') valueType = valueArg.name;
+        } else if (valueArg.type === 'StringLiteral') {
+          valueType = 'string';
+        }
+        formDataFields[fieldName] = valueType;
+      }
+    }
+  }
+
+  if (isFormData && Object.keys(formDataFields).length > 0) {
+    return { payloadInline: formDataFields };
+  }
+
+  return {};
+}
+
+/**
+ * 从 extractObjectConfig 结果中提取 payload 信息（config-object 模式: { url, method, data }）
+ */
+function extractPayloadFromObjectConfig(
+  extracted: ReturnType<typeof extractObjectConfig>,
+  p: any,
+  codeSlice: (s: number, e: number) => string
+): { payloadType?: string; payloadInline: Record<string, any> | null } {
+  let payloadType: string | undefined;
+  let payloadInline: Record<string, any> | null = null;
+
+  if (extracted.dataVarName) {
+    payloadType = findParamType(p, extracted.dataVarName, codeSlice) || undefined;
+    if (!payloadType && !payloadInline) {
+      const traced = traceLocalVariable(p, extracted.dataVarName, codeSlice);
+      if (traced.payloadType) payloadType = traced.payloadType;
+      if (traced.payloadInline) payloadInline = traced.payloadInline;
+    }
+  }
+  if (extracted.dataInline) payloadInline = extracted.dataInline;
+
+  return { payloadType, payloadInline };
+}
+
+/**
+ * 从 SDK 风格调用参数中提取 payload（第二参数 = data）
+ * 如 http.put(path, data) / http.post(path, data) / http.delete(path, data)
+ */
+function extractPayloadFromSecondArg(
+  args: any[],
+  p: any,
+  codeSlice: (s: number, e: number) => string
+): { payloadType?: string; payloadInline: Record<string, any> | null } {
+  let payloadType: string | undefined;
+  let payloadInline: Record<string, any> | null = null;
+
+  if (args.length >= 2) {
+    const secondArg = args[1];
+    if (secondArg.type === 'Identifier') {
+      payloadType = findParamType(p, secondArg.name, codeSlice) || undefined;
+      if (!payloadType) {
+        const traced = traceLocalVariable(p, secondArg.name, codeSlice);
+        if (traced.payloadType) payloadType = traced.payloadType;
+        if (traced.payloadInline) payloadInline = traced.payloadInline;
+      }
+    } else if (secondArg.type === 'ObjectExpression') {
+      payloadInline = {};
+      secondArg.properties.forEach((prop: any) => {
+        if (prop.type === 'ObjectProperty' && prop.key.type === 'Identifier') {
+          payloadInline![prop.key.name] = codeSlice(prop.value.start!, prop.value.end!);
+        }
+      });
+    }
+  }
+
+  return { payloadType, payloadInline };
+}
+
 function buildEntry(
   isResolved: boolean,
   url: string,
@@ -640,7 +903,8 @@ function buildEntry(
   unresolvedReason?: UnresolvedReason,
   hints?: string[],
   payloadType?: string,
-  payloadInline?: Record<string, any> | null
+  payloadInline?: Record<string, any> | null,
+  paramTypes?: Record<string, string>
 ): ResolvedEntry | UnresolvedEntry {
   const lines = codeToParse.split('\n');
   const startLine = Math.max(0, line - 8);
@@ -668,6 +932,7 @@ function buildEntry(
     };
     if (payloadType) result.payloadType = payloadType;
     if (payloadInline) result.payloadInline = payloadInline;
+    if (paramTypes) result.paramTypes = paramTypes;
     return result;
   }
 
@@ -683,5 +948,6 @@ function buildEntry(
   };
   if (payloadType) result.payloadType = payloadType;
   if (payloadInline) result.payloadInline = payloadInline;
+  if (paramTypes) result.paramTypes = paramTypes;
   return result;
 }

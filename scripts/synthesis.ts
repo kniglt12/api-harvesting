@@ -54,12 +54,13 @@ export function synthesizeCommandMap(scanResult: ScanResult, projectPath: string
 function resolvedToCommand(entry: ResolvedEntry): CommandSpec {
   const params: ParamMeta[] = [];
 
-  // 路径参数
+  // 路径参数 — 优先从 paramTypes 获取类型
   const pathVars = entry.url.match(/\{([a-zA-Z0-9_.]+)\}/g);
   if (pathVars) {
     pathVars.forEach((pv: string) => {
       const name = pv.replace(/[{}]/g, '');
-      params.push({ name, type: 'string', location: 'path', description: `路径参数 ${name}` });
+      const type = entry.paramTypes?.[name] || 'string';
+      params.push({ name, type, location: 'path', description: `路径参数 ${name}` });
     });
   }
 
@@ -106,6 +107,7 @@ function resolvedToCommand(entry: ResolvedEntry): CommandSpec {
     lineNumber: entry.line,
     snippet: entry.snippet,
     resolved: true,
+    paramTypes: entry.paramTypes,
   };
 }
 
@@ -116,9 +118,35 @@ function unresolvedToCommand(entry: UnresolvedEntry): CommandSpec {
   const urlMatch = expr.match(/['"`]([^'"`]*\/[^'"`]*)['"`]/);
   const tentativeUrl = urlMatch ? urlMatch[1] : `[${entry.reason}]`;
 
+  // 从 tentative URL 提取路径参数
+  const pathVars2 = tentativeUrl.match(/\{([a-zA-Z0-9_.]+)\}/g);
+  if (pathVars2) {
+    pathVars2.forEach((pv: string) => {
+      const name = pv.replace(/[{}]/g, '');
+      const type = entry.paramTypes?.[name] || 'string';
+      params.push({ name, type, location: 'path', description: `路径参数 ${name}` });
+    });
+  }
+
   let descSuffix = '';
   if (entry.payloadType) {
     descSuffix = ` | payload类型: ${entry.payloadType}`;
+  }
+
+  // 构建 payload：优先类型注解，其次内联对象
+  let payload: Record<string, any> | undefined;
+  if (entry.payloadType) {
+    payload = { _type: entry.payloadType, _source: 'function-signature' };
+    if (entry.payloadInline && Object.keys(entry.payloadInline).length > 0) {
+      for (const [key, val] of Object.entries(entry.payloadInline)) {
+        payload[key] = { type: 'any', required: true, description: `${val}` };
+      }
+    }
+  } else if (entry.payloadInline && Object.keys(entry.payloadInline).length > 0) {
+    payload = { _source: 'inline-object' };
+    for (const [key, val] of Object.entries(entry.payloadInline)) {
+      payload[key] = { type: 'any', required: true, description: `${val}` };
+    }
   }
 
   return {
@@ -129,8 +157,9 @@ function unresolvedToCommand(entry: UnresolvedEntry): CommandSpec {
     sourceFile: entry.sourceFile,
     lineNumber: entry.line,
     snippet: entry.snippet,
-    payload: entry.payloadType ? { _type: entry.payloadType, _source: 'function-signature' } : undefined,
+    payload,
     resolved: false,
+    paramTypes: entry.paramTypes,
   };
 }
 

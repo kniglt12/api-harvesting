@@ -60,13 +60,51 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 
 1. **数据切分**：运行 `npx tsx scripts/prepare_agent_chunks.ts [target_project_path]`，将 unresolved 条目切分为 AI 可处理的小块（默认每块 20 条）。
 
-2. **逐块分析**：AI 依次读取 `audit-results/resolved_semantics/chunk_X.json`，对每个条目：
+2. **逐块分析**：AI 依次读取 `audit-results/resolved_semantics/chunk_X.json`。
+
+   **关键规则：随读随改** — 每读完一个 chunk 必须立即完成分析并写回，再读下一个 chunk。各 chunk 之间相互独立，不得等所有 chunk 读完再批量处理。这样可以确保：
+   - 每个 chunk 的分析不会被后续 chunk 的噪声干扰
+   - 写入的文件可随时被 resolver 增量消费
+   - 长会话压缩时不会丢失已完成的分析结果
+
+   对每个条目：
    - **跨文件追踪**：根据 `sourceFile` 和 `imports` 信息，读取相关源文件
    - **变量解析**：追踪变量定义（如 `API_ROUTES.USER_LIST` → 路由表 → `/api/users`）
    - **SDK 展开**：追踪封装层调用（如 `this.api.get()` → class 定义 → 最终 HTTP 调用）
    - **定义/调用区分**：如果该条目只是对已解析接口的消费，标记为 `alias` 合并
 
-3. **保存结果**：每个分片产出 `chunk_X_vars.json`，包含解析后的 URL 和语义描述。
+3. **保存结果**：将分析结果直接写回对应的 `chunk_X.json` 文件，包含三类数据：
+
+   **`denoise_rules`** — 全局去噪规则，按模式匹配移除噪声条目：
+   ```json
+   { "action": "remove", "pattern": "src/requests/http.ts", "target": "unresolved" }
+   ```
+   - `target`：`"resolved"` | `"unresolved"` | `"both"`，指定作用于哪类条目
+   - `pattern`：匹配 `sourceFile`（路径用 `/`）或 `description` 中包含该字符串的条目
+   - 典型去噪场景：HTTP 客户端框架内部方法（`http.ts` 中的 `get`/`post` 等）、本地缓存读取（`map.get()`）
+
+   **`resolutions`** — 逐条目解析，key 为 chunk 中的 `id`：
+   ```json
+   "unresolved_17": {
+     "sourceFile": "src\\requests\\recruitment\\getWrittenTest.ts",
+     "lineNumber": 4,
+     "resolved_url": "/recruitments/{rid}/file/{group}/WrittenTest",
+     "method": "GET"
+   }
+   ```
+   三种解析方式：
+   - **直接解析**：提供 `resolved_url` + `method`，条目移入 resolved
+   - **别名合并**：提供 `alias_to`（如 `"GET /user/me"`）+ `denoise_action: "remove"`，条目从 unresolved 移除（不新增，避免重复）
+   - **一对多拆分**：提供 `splits: [{resolved_url, method}, ...]`，一个条目拆成多个 resolved
+
+   **`enrichments`** — 按 URL 精确匹配注入语义描述：
+   ```json
+   "/recruitments/{rid}": {
+     "description": "按招募 ID 获取招募详情（名称、截止时间等）"
+   }
+   ```
+   - key 必须与 resolved 条目的 `url` 完全一致（精确匹配，非子串）
+   - description 需有业务含义，不得为 `"获取: /path"` 模板文本
 
 ### 阶段 3：语义综合与合并
 
@@ -80,7 +118,25 @@ description: 从前端源码中提取、分析和综合后端 API 规范。当�
 
 1. **生成手册**：`npx tsx scripts/generate_manual.ts [target_project_path]`
 2. **CLI 验证**：`npx tsx scripts/cli.ts <cmd_name> [key=value]`
-3. **质量审计**：检查最终 command-map.json 中 unresolved 是否全部处理
+
+### 阶段 5：质量验证（必须执行）
+
+手册生成后，必须逐项验证以下规则，确保产出质量：
+
+1. **POST/PUT/PATCH 必有 payload**：所有 `method` 为 `POST`、`PUT`、`PATCH` 的已解析端点，必须包含 `payload` 字段且至少有一个具体属性（仅有 `_source` / `_type` / `_raw` 标记的不算）。通过源码复核确认无 payload 的端点（如仅依赖 URL path 参数），需在 manual 中标注"无请求体"。
+   
+   **Payload 字段必须展开到最基本程度**：不允许 payload 仅显示 `FormData` 或仅有类型名而无字段。必须通过以下策略逐级展开：
+   - 第一优先：TS 类型定义解析（`resolvePayloadFields` — 展开 interface/type alias 字段）
+   - 第二兜底：调用者追踪（搜索项目中所有调用该 API 封装函数的文件，从 `formData.append("key", value)` / `Object.entries({...})` 等数据构造模式中提取字段名与类型）
+   - 验证标准：每个展开的 payload 字段必须有 `type`（非 `any`）和 `description`；对于可推断 enum 值的字段（如 `is_quick` → `"true" | "false"`），应有 `values` 列表。
+
+2. **unresolved 清空**：`command-map.json` 中 `unresolved` 数组应为空 — 所有条目必须经 AI 解析或标记为 denoise/alias 移除。
+
+3. **URL 格式规范**：所有 `url` 不得包含 `[UNRESOLVED]`、`[variable_url]`、`[config_object]` 等占位符；动态段统一使用 `{param}` 语法。
+
+4. **description 非空**：每个 resolved 条目的 `description` 必须有业务含义，不得为默认的 `"提交: /path"` / `"获取: /path"` 模板文本。
+
+5. **路径参数必有类型**：URL 含 `{param}` 占位符的端点，`params` 数组不能为空。每个 param 的 `type` 优先使用函数签名中的 TS 类型（如 `Group`、`Step`），再经 resolver 展开为 enum/union 可选值列表（`values: ["web", "ai", ...]`）。无法匹配类型的降级为 `string`。
 
 ## Schema 规范 — command-map.json 条目结构
 

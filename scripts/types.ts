@@ -14,7 +14,8 @@ export interface ResolvedEntry {
   snippet: string;
   imports: Record<string, string>;
   payloadType?: string;           // 请求体参数的 TS 类型名（从函数签名提取）
-  payloadInline?: Record<string, any>; // 内联 payload 结构（非类型引用而是字面量）
+  payloadInline?: Record<string, any>; // 内联 payload 结构
+  paramTypes?: Record<string, string>; // 所有函数参数的类型映射 { paramName: typeName }
 }
 
 /** 未解析原因 */
@@ -37,6 +38,7 @@ export interface UnresolvedEntry {
   hints: string[];                  // 给 AI 的线索
   payloadType?: string;             // 请求体参数的 TS 类型名（从函数签名提取）
   payloadInline?: Record<string, any>; // 内联 payload 结构
+  paramTypes?: Record<string, string>; // 所有函数参数的类型映射 { paramName: typeName }
 }
 
 // ============================================================
@@ -72,6 +74,7 @@ export interface ParamMeta {
   type: string;
   location: 'path' | 'body' | 'query';
   description: string;
+  values?: string[];  // enum/union 类型的可选值列表
 }
 
 export interface CommandSpec {
@@ -84,6 +87,7 @@ export interface CommandSpec {
   lineNumber?: number;
   snippet?: string;
   resolved?: boolean;  // true = 已确定, false = 待 AI 解析
+  paramTypes?: Record<string, string>;  // 原始扫描参数类型，供 resolver 重新解析
 }
 
 export interface ApiMap {
